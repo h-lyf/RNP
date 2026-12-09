@@ -488,13 +488,20 @@ async fn run_udp_session(
                 match parse_udp_destination(&packet) {
                     Ok((host, port, payload)) => {
                         match lookup_host((host.as_str(), port)).await {
-                            Ok(mut addresses) => {
-                                if let Some(destination) = addresses.next() {
+                            Ok(addresses) => {
+                                let prefer_ipv4 = remote_socket
+                                    .local_addr()
+                                    .map(|address| address.is_ipv4())
+                                    .unwrap_or(true);
+                                let destination = addresses
+                                    .filter(|address| address.is_ipv4() == prefer_ipv4)
+                                    .next();
+                                if let Some(destination) = destination {
                                     if let Err(err) = remote_socket.send_to(payload, destination).await {
                                         debug!(%destination, error = %err, "UDP destination send failed");
                                     }
                                 } else {
-                                    debug!(%host, port, "UDP destination resolved to no addresses");
+                                    debug!(%host, port, "UDP destination has no address matching relay socket family");
                                 }
                             }
                             Err(err) => debug!(%host, port, error = %err, "UDP destination lookup failed"),
@@ -603,6 +610,31 @@ mod tests {
     fn protocol_magic_is_four_bytes() {
         assert_eq!(PROTOCOL_MAGIC, b"RNP1");
         assert_eq!(PROTOCOL_MAGIC.len(), 4);
+    }
+
+    #[test]
+    fn parses_ipv4_udp_destination() {
+        let packet = [1, 8, 8, 8, 8, 0x00, 53, 1, 2, 3];
+        let (host, port, payload) = parse_udp_destination(&packet).unwrap();
+        assert_eq!(host, "8.8.8.8");
+        assert_eq!(port, 53);
+        assert_eq!(payload, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn parses_domain_udp_destination() {
+        let packet = [3, 11, b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b'c', b'o', b'm', 0x01, 0xbb, 9];
+        let (host, port, payload) = parse_udp_destination(&packet).unwrap();
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 443);
+        assert_eq!(payload, &[9]);
+    }
+
+    #[test]
+    fn rejects_truncated_udp_destination() {
+        assert!(parse_udp_destination(&[1, 127, 0]).is_err());
+        assert!(parse_udp_destination(&[3, 0, 0, 53]).is_err());
+        assert!(parse_udp_destination(&[4, 0, 0, 0]).is_err());
     }
 
     #[test]
