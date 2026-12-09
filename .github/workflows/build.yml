@@ -1,10 +1,10 @@
-name: Build and Release
+name: Build and Release Server
 
 on:
   push:
-    branches: [main]
+    branches: [server]
   pull_request:
-    branches: [main]
+    branches: [server]
   workflow_dispatch:
 
 permissions:
@@ -14,9 +14,10 @@ jobs:
   linux-x86_64:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout server branch
         uses: actions/checkout@v4
         with:
+          ref: server
           fetch-depth: 0
 
       - name: Install stable Rust
@@ -46,14 +47,14 @@ jobs:
           sha256sum rnp-server-linux-x86_64 > SHA256SUMS
           {
             echo "Project: RNP"
+            echo "Branch: server"
             echo "Commit: ${GITHUB_SHA}"
             echo "Target: x86_64-unknown-linux-gnu"
             echo "Built by: GitHub Actions"
           } > BUILD-INFO.txt
 
-      # Match the ProcessPanel publishing model: one permanent tag/release,
-      # moved to the latest successful main build and updated in place.
-      - name: Move the stable release tag to this commit
+      # Keep one permanent release and move it only after a successful server build.
+      - name: Move the stable release tag to this server commit
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -71,9 +72,9 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: RNP
           body: |
-            Automatically updated from the latest successful build on the main branch.
+            Automatically updated from the latest successful build on the server branch.
 
-            This release contains the RNP Linux x86_64 server binary for the PingLess Rust container.
+            This release contains the RNP Linux x86_64 server binary. PingLess should deploy the server source directly from the server branch.
           draft: false
           prerelease: false
           overwrite_files: true
