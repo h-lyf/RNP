@@ -20,80 +20,67 @@ if [[ -d .git ]] && [[ ${AUTO_UPDATE} == "1" ]]; then git pull; fi; cargo run --
 
 The startup command runs from the repository root. PingLess must deploy the `server` branch.
 
-## TLS certificate without a domain
+## Files to upload
 
-RNP supports connecting by public IP address. Use a private CA to sign a server certificate whose Subject Alternative Name (SAN) contains the server's IP address. The CA private key stays on your Fedora computer; only the CA certificate is distributed to the client.
+The server reads its configuration from a fixed path; it does not require environment-variable configuration.
 
-Run the following on Fedora. Replace `SERVER_IP` with the public IP address and `25573` with your configured port if different:
+Upload these files through the PingLess file manager:
 
-```bash
-set -euo pipefail
+- `config/config.toml` — copy the contents of [config/config.example.toml](config/config.example.toml), then replace the authentication secret.
+- `config/server.crt` — TLS certificate PEM.
+- `config/server.key` — TLS private key PEM.
 
-SERVER_IP="SERVER_IP"
-mkdir -p "$HOME/rnp-certs"
-cd "$HOME/rnp-certs"
-umask 077
+The resulting container layout is:
 
-# Create a private CA. Keep ca.key offline and never upload it.
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out ca.key
-openssl req -x509 -new -sha256 -days 3650 \
-  -key ca.key \
-  -out ca.crt \
-  -subj "/CN=RNP Private CA"
-
-# Create the server private key and certificate request.
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out server.key
-openssl req -new -key server.key -out server.csr -subj "/CN=RNP Server"
-
-# Sign a server certificate with an IP SAN and server-auth usage.
-cat > server.ext <<EOF
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth
-subjectAltName=IP:${SERVER_IP}
-EOF
-
-openssl x509 -req -sha256 -days 825 \
-  -in server.csr \
-  -CA ca.crt -CAkey ca.key -CAcreateserial \
-  -out server.crt \
-  -extfile server.ext
-
-# Verify the certificate chain and the IP address SAN.
-openssl verify -CAfile ca.crt -verify_ip "$SERVER_IP" server.crt
-
-echo "Generated files in: $HOME/rnp-certs"
+```text
+/home/container/
+├── Cargo.toml
+├── src/
+│   └── main.rs
+└── config/
+    ├── config.toml
+    ├── server.crt
+    └── server.key
 ```
 
-Upload only these two files to PingLess:
-
-- `server.crt` → `config/server.crt`
-- `server.key` → `config/server.key`
-
-Keep `ca.key`, `ca.srl`, `server.csr`, and `server.ext` on your Fedora computer. Never commit or upload `ca.key` or `server.key` to GitHub. Give the client `ca.crt` so it can validate the server certificate. The client must verify both the CA chain and the IP address it connects to; do not disable certificate verification.
-
-If the server's public IP changes, generate a new server certificate with the new IP SAN and replace the certificate on PingLess and the trusted client as appropriate.
-
-## Runtime configuration
-
-| Variable | Default | Description |
-|---|---|---|
-| `RNP_BIND` | `0.0.0.0` | Bind address |
-| `RNP_PORT` | `25573` | TCP and UDP port |
-| `RNP_TLS_CERT` | `config/server.crt` | TLS certificate PEM path |
-| `RNP_TLS_KEY` | `config/server.key` | TLS private key PEM path |
-| `RNP_AUTH_TOKEN` | required | Shared authentication secret, 32–256 bytes |
-| `RUST_LOG` | `info` | Log filter |
-
-Generate a strong token on Fedora:
+Generate a strong authentication secret on Fedora:
 
 ```bash
 openssl rand -hex 32
 ```
 
-Set the resulting 64-character hexadecimal value as the PingLess environment variable `RNP_AUTH_TOKEN`. Store the same value securely for the client. Do not put it in source code, command-line arguments, logs, or public files.
+Paste the resulting 64-character hexadecimal string into `server.auth_token` in `config/config.toml`. Use the same secret for the future client. Do not commit the real configuration file or private key to GitHub, and do not share the secret in logs or chat.
 
-TCP and UDP use separate transport namespaces, so both can bind to port `25573`.
+## Configuration reference
+
+Example `config/config.toml`:
+
+```toml
+[server]
+bind = "0.0.0.0"
+port = 25573
+tls_cert = "config/server.crt"
+tls_key = "config/server.key"
+auth_token = "REPLACE_WITH_A_RANDOM_64_CHARACTER_HEX_SECRET"
+
+[logging]
+level = "info"
+```
+
+| Setting | Description |
+|---|---|
+| `server.bind` | Local bind address; normally `0.0.0.0` |
+| `server.port` | TCP and UDP port; normally `25573` |
+| `server.tls_cert` | TLS certificate PEM path |
+| `server.tls_key` | TLS private key PEM path |
+| `server.auth_token` | Shared secret, 32–256 bytes |
+| `logging.level` | Tracing filter, e.g. `info`, `debug`, or `warn` |
+
+Paths are resolved relative to the project root (`/home/container`). The configuration file is loaded on every startup. Invalid or missing settings stop startup with an error.
+
+## TLS certificate
+
+The server loads the certificate and private key from the paths configured in `config/config.toml`. The certificate and private key must be PEM encoded and must match each other. Keep the private key private. The client certificate-verification policy is a separate client-side setting; accepting arbitrary certificates weakens protection against man-in-the-middle attacks.
 
 ## Protocol phase 1
 
@@ -114,6 +101,7 @@ The server compares tokens in constant time and applies a 10-second handshake/au
 
 Implemented:
 - TCP and UDP listeners sharing port `25573`
+- TOML file-based runtime configuration
 - TLS 1.3 server handshake on TCP
 - Shared-secret authentication inside TLS
 - Protocol magic/version marker and bounded token length

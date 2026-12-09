@@ -1,10 +1,17 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use rustls::{
     ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer},
     version::TLS13,
 };
-use std::{env, fs::File, io::BufReader, net::SocketAddr, sync::Arc, time::Duration};
+use serde::Deserialize;
+use std::{
+    fs::{self, File},
+    io::BufReader,
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -16,38 +23,63 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+const CONFIG_PATH: &str = "config/config.toml";
 const PROTOCOL_MAGIC: &[u8; 4] = b"RNP1";
 const MIN_TOKEN_LEN: usize = 32;
 const MAX_TOKEN_LEN: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    server: ServerSettings,
+    logging: LoggingSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerSettings {
+    bind: String,
+    port: u16,
+    tls_cert: String,
+    tls_key: String,
+    auth_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoggingSettings {
+    level: String,
+}
+
+impl Config {
+    fn load() -> Result<Self> {
+        let contents = fs::read_to_string(CONFIG_PATH)
+            .with_context(|| format!("failed to read configuration file: {CONFIG_PATH}"))?;
+        let config: Self = toml::from_str(&contents)
+            .with_context(|| format!("failed to parse TOML configuration: {CONFIG_PATH}"))?;
+
+        let token_len = config.server.auth_token.len();
+        if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token_len) {
+            bail!("server.auth_token must contain 32 to 256 bytes");
+        }
+
+        Ok(config)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let config = Config::load()?;
+    let filter = EnvFilter::try_new(&config.logging.level)
+        .context("logging.level is not a valid tracing filter")?;
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let bind_ip = env::var("RNP_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
-    let port: u16 = env::var("RNP_PORT")
-        .unwrap_or_else(|_| "25573".to_string())
+    let address: SocketAddr = format!("{}:{}", config.server.bind, config.server.port)
         .parse()
-        .context("RNP_PORT must be a valid TCP/UDP port")?;
-    let address: SocketAddr = format!("{bind_ip}:{port}")
-        .parse()
-        .context("invalid RNP_BIND/RNP_PORT address")?;
-
-    let auth_token = env::var("RNP_AUTH_TOKEN")
-        .context("RNP_AUTH_TOKEN is required; configure a random secret of at least 32 bytes")?
-        .into_bytes();
-    if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&auth_token.len()) {
-        bail!("RNP_AUTH_TOKEN must contain 32 to 256 bytes");
-    }
-
-    let cert_path = env::var("RNP_TLS_CERT").unwrap_or_else(|_| "config/server.crt".into());
-    let key_path = env::var("RNP_TLS_KEY").unwrap_or_else(|_| "config/server.key".into());
-    let tls_acceptor = build_tls_acceptor(&cert_path, &key_path)?;
+        .context("invalid server.bind/server.port address")?;
+    let tls_acceptor = build_tls_acceptor(&config.server.tls_cert, &config.server.tls_key)?;
+    let auth_token = config.server.auth_token.into_bytes();
 
     // TCP and UDP have independent transport namespaces and may share the same port.
     let tcp = TcpListener::bind(address)
@@ -240,5 +272,24 @@ mod tests {
         assert!(bool::from(expected.ct_eq(same)));
         assert!(!bool::from(expected.ct_eq(different)));
         assert_ne!(expected.len(), b"short".len());
+    }
+
+    #[test]
+    fn parses_toml_configuration() {
+        let contents = r#"
+[server]
+bind = "0.0.0.0"
+port = 25573
+tls_cert = "config/server.crt"
+tls_key = "config/server.key"
+auth_token = "0123456789abcdef0123456789abcdef"
+
+[logging]
+level = "info"
+"#;
+        let config: Config = toml::from_str(contents).expect("valid TOML configuration");
+        assert_eq!(config.server.bind, "0.0.0.0");
+        assert_eq!(config.server.port, 25573);
+        assert_eq!(config.logging.level, "info");
     }
 }

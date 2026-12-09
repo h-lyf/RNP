@@ -1,0 +1,14 @@
+# Copy this file to config/config.toml and replace auth_token with your own secret.
+# Keep config/config.toml private; do not commit it to GitHub.
+
+[server]
+bind = "0.0.0.0"
+port = 25573
+tls_cert = "config/server.crt"
+tls_key = "config/server.key"
+# Generate a random value on Fedora with: openssl rand -hex 32
+# Use the resulting 64-character hexadecimal string (do not include angle brackets).
+auth_token = "REPLACE_WITH_A_RANDOM_64_CHARACTER_HEX_SECRET"
+
+[logging]
+level = "info"
