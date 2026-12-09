@@ -411,34 +411,53 @@ async fn handle_udp_associate(
         sessions.lock().await.remove(&session_id);
         return Err(err).context("failed to send UDP association response");
     }
-    tls.flush().await?;
+    if let Err(err) = tls.flush().await {
+        sessions.lock().await.remove(&session_id);
+        return Err(err).context("failed to flush UDP association response");
+    }
 
     info!(%peer, "UDP association established");
     let worker_socket = Arc::clone(&shared_socket);
     let worker_sessions = Arc::clone(&sessions);
-    let worker = tokio::spawn(async move {
+    let mut worker = tokio::spawn(async move {
         run_udp_session(worker_socket, session_id, receiver, worker_sessions).await;
     });
+    let mut worker_finished = false;
 
     let mut control = [0_u8; 1];
     loop {
-        match tls.read(&mut control).await {
-            Ok(0) => break,
-            Ok(_) => {
-                warn!(%peer, "unexpected data on UDP association control stream");
+        tokio::select! {
+            result = &mut worker => {
+                worker_finished = true;
+                if let Err(err) = result {
+                    warn!(%peer, error = %err, "UDP association worker terminated unexpectedly");
+                }
                 break;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                sessions.lock().await.remove(&session_id);
-                worker.abort();
-                return Err(err).context("UDP association control stream failed");
+            read = tls.read(&mut control) => {
+                match read {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        warn!(%peer, "unexpected data on UDP association control stream");
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        sessions.lock().await.remove(&session_id);
+                        worker.abort();
+                        let _ = worker.await;
+                        return Err(err).context("UDP association control stream failed");
+                    }
+                }
             }
         }
     }
 
     sessions.lock().await.remove(&session_id);
-    worker.abort();
+    if !worker_finished {
+        worker.abort();
+        let _ = worker.await;
+    }
     info!(%peer, "UDP association closed");
     Ok(())
 }
