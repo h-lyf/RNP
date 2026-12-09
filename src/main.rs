@@ -623,7 +623,9 @@ mod tests {
 
     #[test]
     fn parses_domain_udp_destination() {
-        let packet = [3, 11, b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b'c', b'o', b'm', 0x01, 0xbb, 9];
+        let packet = [
+            3, 11, b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b'c', b'o', b'm', 0x01, 0xbb, 9,
+        ];
         let (host, port, payload) = parse_udp_destination(&packet).unwrap();
         assert_eq!(host, "example.com");
         assert_eq!(port, 443);
