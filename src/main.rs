@@ -231,7 +231,9 @@ async fn handle_socks(
         bail!("server could not connect to destination");
     }
     send_socks_reply(&mut local, 0).await?;
-    let (up, down) = copy_bidirectional(&mut local, &mut tls).await.context("SOCKS relay failed")?;
+    let (up, down) = copy_bidirectional(&mut local, &mut tls)
+        .await
+        .map_err(|err| anyhow::anyhow!("SOCKS TCP relay I/O error: {err}"))?;
     debug!(uploaded = up, downloaded = down, "SOCKS tunnel finished");
     Ok(())
 }
@@ -307,6 +309,10 @@ async fn handle_udp_associate(
     let mut udp_buffer = vec![0_u8; 65_507];
     let mut tcp_buffer = [0_u8; 1];
     let mut client_peer: Option<SocketAddr> = None;
+    let mut uploaded_bytes = 0_u64;
+    let mut downloaded_bytes = 0_u64;
+    let mut uploaded_packets = 0_u64;
+    let mut downloaded_packets = 0_u64;
 
     loop {
         tokio::select! {
@@ -319,8 +325,11 @@ async fn handle_udp_associate(
                         continue;
                     }
                     if let Some(client) = client_peer {
+                        let payload_size = size - 4 - UDP_SESSION_ID_LEN;
                         udp.send_to(&udp_buffer[4 + UDP_SESSION_ID_LEN..size], client)
                             .await.context("failed to return UDP packet to SOCKS application")?;
+                        downloaded_bytes += payload_size as u64;
+                        downloaded_packets += 1;
                     }
                 } else {
                     if source.ip() != local.peer_addr()?.ip() {
@@ -336,6 +345,8 @@ async fn handle_udp_associate(
                     framed.extend_from_slice(session_id);
                     framed.extend_from_slice(&udp_buffer[3..size]);
                     udp.send_to(&framed, server_socket).await.context("failed to send UDP packet to server")?;
+                    uploaded_bytes += (size - 3) as u64;
+                    uploaded_packets += 1;
                 }
             }
             read = tls.read(&mut tcp_buffer) => {
@@ -351,6 +362,13 @@ async fn handle_udp_associate(
             }
         }
     }
+    info!(
+        uploaded_bytes,
+        downloaded_bytes,
+        uploaded_packets,
+        downloaded_packets,
+        "SOCKS5 UDP association closed"
+    );
     Ok(())
 }
 
