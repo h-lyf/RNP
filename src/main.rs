@@ -248,11 +248,18 @@ async fn handle_udp_associate(
     let _client_requested_port = timeout(IO_TIMEOUT, local.read_u16())
         .await.context("UDP ASSOCIATE port timeout")??;
 
-    let local_ip = local.local_addr()?.ip();
-    let udp = UdpSocket::bind(SocketAddr::new(local_ip, 0)).await.context("failed to bind local UDP socket")?;
-    let local_udp = udp.local_addr()?;
-
+    // Bind the relay socket to the wildcard interface, not 127.0.0.1.
+    // The SOCKS TCP connection's local address is used only as the address
+    // advertised back to the local application.
     let remote = connect_server(server_addr).await?;
+    let remote_peer = remote.peer_addr()?;
+    let udp_bind = if remote_peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let udp = UdpSocket::bind(udp_bind).await.context("failed to bind local UDP socket")?;
+    let udp_port = udp.local_addr()?.port();
+    let advertised_ip = local.local_addr()?.ip();
+    let local_udp = SocketAddr::new(advertised_ip, udp_port);
+    let server_socket = remote_peer;
+
     let name = ServerName::try_from(server_name.to_owned()).context("invalid TLS server_name")?;
     let mut tls = timeout(IO_TIMEOUT, connector.connect(name, remote))
         .await.context("TLS handshake timeout")??;
@@ -295,7 +302,6 @@ async fn handle_udp_associate(
     local.write_all(&reply).await?;
     local.flush().await?;
 
-    let server_socket = resolve_server_udp(server_addr, local_udp.is_ipv4()).await?;
     info!(%local_udp, %server_socket, "SOCKS5 UDP association ready");
 
     let mut udp_buffer = vec![0_u8; 65_507];
@@ -346,23 +352,6 @@ async fn handle_udp_associate(
         }
     }
     Ok(())
-}
-
-async fn resolve_server_udp(address: &str, prefer_ipv4: bool) -> Result<SocketAddr> {
-    let mut addrs = timeout(IO_TIMEOUT, lookup_host(address))
-        .await.context("server UDP DNS lookup timeout")??;
-    let resolved: Vec<_> = addrs.by_ref().collect();
-    resolved.into_iter()
-        .find(|addr| addr.is_ipv4() == prefer_ipv4)
-        .or_else(|| {
-            // If the local SOCKS listener family differs, the OS may still support dual-stack.
-            None
-        })
-        .or_else(|| {
-            // Preserve a deterministic fallback when only one address family resolves.
-            None
-        })
-        .ok_or_else(|| anyhow::anyhow!("server address has no compatible UDP address"))
 }
 
 async fn read_socks_address(stream: &mut TcpStream, atyp: u8) -> Result<(u8, Vec<u8>)> {
