@@ -26,6 +26,9 @@ const UDP_SESSION_ID_LEN: usize = 16;
 const MAX_CONNECTIONS: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DOMAIN_LEN: usize = 255;
+const MAX_UDP_DATAGRAM_SIZE: usize = 65_507;
+const UDP_FRAME_OVERHEAD: usize = 4 + UDP_SESSION_ID_LEN;
+const MAX_UDP_INNER_PACKET_SIZE: usize = MAX_UDP_DATAGRAM_SIZE - UDP_FRAME_OVERHEAD;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -306,7 +309,7 @@ async fn handle_udp_associate(
 
     info!(%local_udp, %server_socket, "SOCKS5 UDP association ready");
 
-    let mut udp_buffer = vec![0_u8; 65_507];
+    let mut udp_buffer = vec![0_u8; MAX_UDP_DATAGRAM_SIZE];
     let mut tcp_buffer = [0_u8; 1];
     let mut client_peer: Option<SocketAddr> = None;
     let mut uploaded_bytes = 0_u64;
@@ -335,8 +338,24 @@ async fn handle_udp_associate(
                         || &udp_buffer[4..4 + UDP_SESSION_ID_LEN] != session_id {
                         continue;
                     }
+                    if size > MAX_UDP_DATAGRAM_SIZE {
+                        warn!(
+                            packet_bytes = size,
+                            max_bytes = MAX_UDP_DATAGRAM_SIZE,
+                            "dropped oversized UDP relay response"
+                        );
+                        continue;
+                    }
                     if let Some(client) = client_peer {
-                        let payload_size = size - 4 - UDP_SESSION_ID_LEN;
+                        let payload_size = size - UDP_FRAME_OVERHEAD;
+                        if payload_size > MAX_UDP_INNER_PACKET_SIZE {
+                            warn!(
+                                packet_bytes = payload_size,
+                                max_bytes = MAX_UDP_INNER_PACKET_SIZE,
+                                "dropped oversized SOCKS5 UDP response"
+                            );
+                            continue;
+                        }
                         udp.send_to(&udp_buffer[4 + UDP_SESSION_ID_LEN..size], client)
                             .await.context("failed to return UDP packet to SOCKS application")?;
                         downloaded_bytes += payload_size as u64;
@@ -350,8 +369,16 @@ async fn handle_udp_associate(
                     if size < 4 || udp_buffer[0] != 0 || udp_buffer[1] != 0 || udp_buffer[2] != 0 {
                         continue;
                     }
+                    if size - 3 > MAX_UDP_INNER_PACKET_SIZE {
+                        warn!(
+                            packet_bytes = size - 3,
+                            max_bytes = MAX_UDP_INNER_PACKET_SIZE,
+                            "dropped oversized SOCKS5 UDP datagram"
+                        );
+                        continue;
+                    }
                     client_peer = Some(source);
-                    let mut framed = Vec::with_capacity(4 + UDP_SESSION_ID_LEN + size - 3);
+                    let mut framed = Vec::with_capacity(UDP_FRAME_OVERHEAD + size - 3);
                     framed.extend_from_slice(UDP_MAGIC);
                     framed.extend_from_slice(session_id);
                     framed.extend_from_slice(&udp_buffer[3..size]);
