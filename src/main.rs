@@ -95,10 +95,9 @@ async fn main() -> Result<()> {
 fn build_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor> {
     let cert_file = File::open(cert_path)
         .with_context(|| format!("failed to open TLS certificate: {cert_path}"))?;
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(cert_file))
-            .collect::<std::result::Result<_, _>>()
-            .context("failed to parse TLS certificate PEM")?;
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+        .collect::<std::result::Result<_, _>>()
+        .context("failed to parse TLS certificate PEM")?;
     if certs.is_empty() {
         bail!("TLS certificate file contains no certificates");
     }
@@ -149,7 +148,9 @@ async fn handle_tcp(
     if authenticate(&mut tls, expected_token.as_slice()).await? {
         info!(%peer, "TLS 1.3 client authenticated");
         // This phase validates the secure channel only. Proxy forwarding is not implemented yet.
-        tls.flush().await.context("failed to flush authentication response")?;
+        tls.flush()
+            .await
+            .context("failed to flush authentication response")?;
     } else {
         warn!(%peer, "client authentication rejected");
     }
@@ -157,20 +158,14 @@ async fn handle_tcp(
     Ok(())
 }
 
-async fn authenticate(
-    stream: &mut TlsStream<TcpStream>,
-    expected_token: &[u8],
-) -> Result<bool> {
+async fn authenticate(stream: &mut TlsStream<TcpStream>, expected_token: &[u8]) -> Result<bool> {
     let auth_result = timeout(HANDSHAKE_TIMEOUT, read_auth_request(stream))
         .await
         .context("application authentication timed out")??;
 
-    let accepted = auth_result
-        .as_deref()
-        .is_some_and(|provided| {
-            provided.len() == expected_token.len()
-                && bool::from(provided.ct_eq(expected_token))
-        });
+    let accepted = auth_result.as_deref().is_some_and(|provided| {
+        provided.len() == expected_token.len() && bool::from(provided.ct_eq(expected_token))
+    });
 
     stream
         .write_all(PROTOCOL_MAGIC)
@@ -180,27 +175,39 @@ async fn authenticate(
         .write_all(&[u8::from(!accepted)])
         .await
         .context("failed to write authentication status")?;
-    stream.flush().await.context("failed to flush authentication response")?;
+    stream
+        .flush()
+        .await
+        .context("failed to flush authentication response")?;
 
     Ok(accepted)
 }
 
 async fn read_auth_request(stream: &mut TlsStream<TcpStream>) -> Result<Option<Vec<u8>>> {
     let mut magic = [0_u8; 4];
-    stream.read_exact(&mut magic).await.context("failed to read protocol magic")?;
+    stream
+        .read_exact(&mut magic)
+        .await
+        .context("failed to read protocol magic")?;
     if &magic != PROTOCOL_MAGIC {
         bail!("unsupported protocol magic");
     }
 
     let mut length = [0_u8; 2];
-    stream.read_exact(&mut length).await.context("failed to read token length")?;
+    stream
+        .read_exact(&mut length)
+        .await
+        .context("failed to read token length")?;
     let token_len = usize::from(u16::from_be_bytes(length));
     if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token_len) {
         bail!("invalid authentication token length");
     }
 
     let mut token = vec![0_u8; token_len];
-    stream.read_exact(&mut token).await.context("failed to read authentication token")?;
+    stream
+        .read_exact(&mut token)
+        .await
+        .context("failed to read authentication token")?;
     Ok(Some(token))
 }
 
