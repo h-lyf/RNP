@@ -1,17 +1,10 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use rustls::{
+    ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer},
     version::TLS13,
-    ServerConfig,
 };
-use std::{
-    env,
-    fs::File,
-    io::BufReader,
-    net::SocketAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{env, fs::File, io::BufReader, net::SocketAddr, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -19,7 +12,7 @@ use tokio::{
     signal,
     time::timeout,
 };
-use tokio_rustls::{server::TlsStream, TlsAcceptor};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
