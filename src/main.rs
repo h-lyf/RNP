@@ -16,9 +16,9 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
-    net::{lookup_host, TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream, UdpSocket, lookup_host},
     signal,
-    sync::{mpsc, Mutex, Semaphore},
+    sync::{Mutex, Semaphore, mpsc},
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -192,9 +192,9 @@ async fn run_tcp(
                 let udp_sessions = Arc::clone(&udp_sessions);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(err) = handle_tcp(
-                        stream, peer, acceptor, token, udp_socket, udp_sessions
-                    ).await {
+                    if let Err(err) =
+                        handle_tcp(stream, peer, acceptor, token, udp_socket, udp_sessions).await
+                    {
                         debug!(%peer, error = %err, "connection closed");
                     }
                 });
@@ -233,10 +233,7 @@ async fn handle_tcp(
     }
 }
 
-async fn handle_tcp_connect(
-    mut tls: TlsStream<TcpStream>,
-    peer: SocketAddr,
-) -> Result<()> {
+async fn handle_tcp_connect(mut tls: TlsStream<TcpStream>, peer: SocketAddr) -> Result<()> {
     // Apply one deadline to the complete destination frame, not only its first byte.
     let (host, port) = timeout(HANDSHAKE_TIMEOUT, read_destination(&mut tls))
         .await
@@ -386,7 +383,10 @@ async fn handle_udp_associate(
     let (sender, receiver) = mpsc::channel(UDP_SESSION_QUEUE);
     sessions.lock().await.insert(
         session_id,
-        UdpSession { peer_ip: peer.ip(), sender },
+        UdpSession {
+            peer_ip: peer.ip(),
+            sender,
+        },
     );
 
     let mut response = [0_u8; 1 + UDP_SESSION_ID_LEN];
@@ -460,7 +460,11 @@ async fn run_udp_session(
     session_id: [u8; UDP_SESSION_ID_LEN],
     mut receiver: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
 ) {
-    let bind_addr = if shared_socket.local_addr().map(|a| a.is_ipv4()).unwrap_or(true) {
+    let bind_addr = if shared_socket
+        .local_addr()
+        .map(|a| a.is_ipv4())
+        .unwrap_or(true)
+    {
         "0.0.0.0:0"
     } else {
         "[::]:0"
@@ -529,18 +533,30 @@ fn parse_udp_destination(packet: &[u8]) -> Result<(String, u16, &[u8])> {
     let atyp = packet[0];
     let (host, offset) = match atyp {
         1 => {
-            if packet.len() < 1 + 4 + 2 { bail!("truncated IPv4 UDP address"); }
-            (std::net::Ipv4Addr::new(packet[1], packet[2], packet[3], packet[4]).to_string(), 5)
+            if packet.len() < 1 + 4 + 2 {
+                bail!("truncated IPv4 UDP address");
+            }
+            (
+                std::net::Ipv4Addr::new(packet[1], packet[2], packet[3], packet[4]).to_string(),
+                5,
+            )
         }
         3 => {
-            if packet.len() < 2 { bail!("truncated UDP domain length"); }
+            if packet.len() < 2 {
+                bail!("truncated UDP domain length");
+            }
             let len = usize::from(packet[1]);
-            if len == 0 || packet.len() < 2 + len + 2 { bail!("invalid UDP domain length"); }
-            let host = std::str::from_utf8(&packet[2..2 + len]).context("UDP domain is not UTF-8")?;
+            if len == 0 || packet.len() < 2 + len + 2 {
+                bail!("invalid UDP domain length");
+            }
+            let host =
+                std::str::from_utf8(&packet[2..2 + len]).context("UDP domain is not UTF-8")?;
             (host.to_owned(), 2 + len)
         }
         4 => {
-            if packet.len() < 1 + 16 + 2 { bail!("truncated IPv6 UDP address"); }
+            if packet.len() < 1 + 16 + 2 {
+                bail!("truncated IPv6 UDP address");
+            }
             let mut bytes = [0_u8; 16];
             bytes.copy_from_slice(&packet[1..17]);
             (std::net::Ipv6Addr::from(bytes).to_string(), 17)
@@ -548,7 +564,9 @@ fn parse_udp_destination(packet: &[u8]) -> Result<(String, u16, &[u8])> {
         _ => bail!("unsupported UDP address type"),
     };
     let port = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
-    if port == 0 { bail!("UDP destination port cannot be zero"); }
+    if port == 0 {
+        bail!("UDP destination port cannot be zero");
+    }
     Ok((host, port, &packet[offset + 2..]))
 }
 
