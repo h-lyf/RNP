@@ -17,6 +17,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream, UdpSocket},
     signal,
+    sync::Semaphore,
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -29,6 +30,7 @@ const MIN_TOKEN_LEN: usize = 32;
 const MAX_TOKEN_LEN: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONNECTIONS: usize = 256;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,7 +97,13 @@ async fn main() -> Result<()> {
     info!("UDP listener ready (QUIC not enabled in this phase)");
     info!("Authentication is enabled");
 
-    let tcp_task = tokio::spawn(run_tcp(tcp, tls_acceptor, Arc::new(auth_token)));
+    let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let tcp_task = tokio::spawn(run_tcp(
+        tcp,
+        tls_acceptor,
+        Arc::new(auth_token),
+        connection_slots,
+    ));
     let udp_task = tokio::spawn(run_udp(udp));
 
     tokio::select! {
@@ -143,13 +151,27 @@ fn build_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-async fn run_tcp(listener: TcpListener, acceptor: TlsAcceptor, token: Arc<Vec<u8>>) {
+async fn run_tcp(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    token: Arc<Vec<u8>>,
+    slots: Arc<Semaphore>,
+) {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let permit = match Arc::clone(&slots).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        warn!(%peer, limit = MAX_CONNECTIONS, "TCP connection limit reached");
+                        drop(stream);
+                        continue;
+                    }
+                };
                 let acceptor = acceptor.clone();
                 let token = Arc::clone(&token);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(err) = handle_tcp(stream, peer, acceptor, token).await {
                         debug!(%peer, error = %err, "connection closed");
                     }
