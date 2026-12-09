@@ -587,7 +587,7 @@ async fn run_udp_session(
             }
             dns_result = dns_tasks.join_next(), if !dns_tasks.is_empty() => {
                 match dns_result {
-                    Some(Ok((host, port, Ok((destination, payload))))) => {
+                    Some(Ok((_, _, Ok((destination, payload))))) => {
                         match remote_socket.send_to(&payload, destination).await {
                             Ok(size) => {
                                 uploaded_bytes += size as u64;
