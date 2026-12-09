@@ -53,7 +53,10 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 - Shared-token authentication.
 - Concurrent TCP tunnels (up to 256 local sessions).
 
-Not implemented: SOCKS5 UDP ASSOCIATE, QUIC, UDP forwarding, and MUX.
+- SOCKS5 UDP ASSOCIATE using a local UDP socket and an authenticated server-side UDP relay.
+- UDP datagrams support IPv4, IPv6, and domain-name destinations; DNS resolution occurs on the server.
+
+Not implemented: QUIC and MUX. UDP forwarding uses the RNP UDP relay protocol, not QUIC.
 
 ## GitHub Actions
 
