@@ -40,8 +40,10 @@ Generate a token with `openssl rand -hex 32`. Put the same value in the client c
 - Bidirectional TCP relay.
 - Connection and handshake timeouts.
 - TCP and UDP sockets can bind the same numeric port.
+- SOCKS5 UDP ASSOCIATE with an authenticated UDP relay tied to the TLS control session.
+- UDP forwarding for IPv4, IPv6, and domain-name destinations (DNS is resolved by the server).
 
-Not implemented yet: QUIC, UDP forwarding, SOCKS5 UDP ASSOCIATE, and MUX. The UDP listener remains a placeholder and is not used by the current TCP SOCKS5 client.
+Not implemented yet: QUIC and MUX. UDP datagrams are carried directly over the server's UDP socket; this is not QUIC.
 
 ## Security notes
 
