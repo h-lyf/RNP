@@ -220,6 +220,7 @@ async fn handle_socks(
     if &response[..4] != MAGIC { bail!("server returned invalid protocol magic"); }
     if response[4] != 0 { bail!("server rejected authentication token"); }
 
+    tls.write_u8(0x01).await?;
     tls.write_u8(atyp).await?;
     tls.write_all(&address).await?;
     tls.write_u16(port).await?;
@@ -303,34 +304,32 @@ async fn handle_udp_associate(
     loop {
         tokio::select! {
             received = udp.recv_from(&mut udp_buffer) => {
-                let (size, peer) = received.context("local UDP receive failed")?;
-                if peer.ip() != local.peer_addr()?.ip() {
-                    debug!(%peer, "ignored UDP packet from a different client IP");
-                    continue;
-                }
-                if size < 4 || udp_buffer[0] != 0 || udp_buffer[1] != 0 || udp_buffer[2] != 0 {
-                    continue;
-                }
-                if client_peer.is_some_and(|known| known != peer) {
-                    debug!(%peer, "UDP client endpoint changed");
-                }
-                client_peer = Some(peer);
-                let mut framed = Vec::with_capacity(4 + UDP_SESSION_ID_LEN + size - 3);
-                framed.extend_from_slice(UDP_MAGIC);
-                framed.extend_from_slice(session_id);
-                framed.extend_from_slice(&udp_buffer[3..size]);
-                udp.send_to(&framed, server_socket).await.context("failed to send UDP packet to server")?;
-            }
-            received = udp.recv_from(&mut udp_buffer) => {
                 let (size, source) = received.context("UDP receive failed")?;
-                if source != server_socket || size < 4 + UDP_SESSION_ID_LEN + 3
-                    || &udp_buffer[..4] != UDP_MAGIC
-                    || &udp_buffer[4..4 + UDP_SESSION_ID_LEN] != session_id {
-                    continue;
-                }
-                if let Some(client) = client_peer {
-                    udp.send_to(&udp_buffer[4 + UDP_SESSION_ID_LEN..size], client)
-                        .await.context("failed to return UDP packet to SOCKS application")?;
+                if source == server_socket {
+                    if size < 4 + UDP_SESSION_ID_LEN + 3
+                        || &udp_buffer[..4] != UDP_MAGIC
+                        || &udp_buffer[4..4 + UDP_SESSION_ID_LEN] != session_id {
+                        continue;
+                    }
+                    if let Some(client) = client_peer {
+                        udp.send_to(&udp_buffer[4 + UDP_SESSION_ID_LEN..size], client)
+                            .await.context("failed to return UDP packet to SOCKS application")?;
+                    }
+                } else {
+                    let peer = source;
+                    if peer.ip() != local.peer_addr()?.ip() {
+                        debug!(%peer, "ignored UDP packet from a different client IP");
+                        continue;
+                    }
+                    if size < 4 || udp_buffer[0] != 0 || udp_buffer[1] != 0 || udp_buffer[2] != 0 {
+                        continue;
+                    }
+                    client_peer = Some(peer);
+                    let mut framed = Vec::with_capacity(4 + UDP_SESSION_ID_LEN + size - 3);
+                    framed.extend_from_slice(UDP_MAGIC);
+                    framed.extend_from_slice(session_id);
+                    framed.extend_from_slice(&udp_buffer[3..size]);
+                    udp.send_to(&framed, server_socket).await.context("failed to send UDP packet to server")?;
                 }
             }
             read = tls.read(&mut tcp_buffer) => {
