@@ -573,11 +573,7 @@ async fn run_udp_session(
 
     sessions.lock().await.remove(&session_id);
     info!(
-        uploaded_bytes,
-        downloaded_bytes,
-        uploaded_packets,
-        downloaded_packets,
-        "UDP association closed"
+        uploaded_bytes, downloaded_bytes, uploaded_packets, downloaded_packets, "UDP association closed"
     );
 }
 
