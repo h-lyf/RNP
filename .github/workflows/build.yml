@@ -1,14 +1,21 @@
-name: Build
+name: Build and Release
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag, for example v0.1.0"
+        required: true
+        default: "v0.1.0"
+        type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   linux-x86_64:
@@ -35,9 +42,20 @@ jobs:
       - name: Build server for PingLess Rust container
         run: cargo build --release --locked --bin rnp-server
 
-      - name: Upload server binary
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: rnp-server-linux-x86_64
           path: target/release/rnp-server
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish binary to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          target_commitish: main
+          name: RNP ${{ inputs.release_tag || github.ref_name }}
+          generate_release_notes: true
+          files: target/release/rnp-server
