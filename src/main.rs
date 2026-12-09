@@ -35,6 +35,8 @@ const MAX_CONNECTIONS: usize = 256;
 const UDP_PROTOCOL_MAGIC: &[u8; 4] = b"RNU1";
 const UDP_SESSION_ID_LEN: usize = 16;
 const UDP_SESSION_QUEUE: usize = 128;
+const MAX_UDP_SESSIONS: usize = 256;
+const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -382,13 +384,19 @@ async fn handle_udp_associate(
     getrandom::fill(&mut session_id)
         .map_err(|err| anyhow::anyhow!("failed to generate UDP session ID: {err}"))?;
     let (sender, receiver) = mpsc::channel(UDP_SESSION_QUEUE);
-    sessions.lock().await.insert(
-        session_id,
-        UdpSession {
-            peer_ip: peer.ip(),
-            sender,
-        },
-    );
+    {
+        let mut map = sessions.lock().await;
+        if map.len() >= MAX_UDP_SESSIONS {
+            bail!("UDP session limit reached");
+        }
+        map.insert(
+            session_id,
+            UdpSession {
+                peer_ip: peer.ip(),
+                sender,
+            },
+        );
+    }
 
     let mut response = [0_u8; 1 + UDP_SESSION_ID_LEN];
     response[0] = 0;
@@ -401,8 +409,9 @@ async fn handle_udp_associate(
 
     info!(%peer, "UDP association established");
     let worker_socket = Arc::clone(&shared_socket);
+    let worker_sessions = Arc::clone(&sessions);
     let worker = tokio::spawn(async move {
-        run_udp_session(worker_socket, session_id, receiver).await;
+        run_udp_session(worker_socket, session_id, receiver, worker_sessions).await;
     });
 
     let mut control = [0_u8; 1];
@@ -460,6 +469,7 @@ async fn run_udp_session(
     shared_socket: Arc<UdpSocket>,
     session_id: [u8; UDP_SESSION_ID_LEN],
     mut receiver: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    sessions: UdpSessions,
 ) {
     let bind_addr = if shared_socket
         .local_addr()
@@ -474,37 +484,60 @@ async fn run_udp_session(
         Ok(socket) => socket,
         Err(err) => {
             error!(error = %err, "failed to bind UDP relay socket");
+            sessions.lock().await.remove(&session_id);
             return;
         }
     };
     let mut client_peer = None;
     let mut buffer = vec![0_u8; 65_507];
+    let mut uploaded_bytes = 0_u64;
+    let mut downloaded_bytes = 0_u64;
+    let mut uploaded_packets = 0_u64;
+    let mut downloaded_packets = 0_u64;
+    let idle = tokio::time::sleep(UDP_SESSION_IDLE_TIMEOUT);
+    tokio::pin!(idle);
 
     loop {
         tokio::select! {
+            _ = &mut idle => {
+                info!(
+                    uploaded_bytes,
+                    downloaded_bytes,
+                    uploaded_packets,
+                    downloaded_packets,
+                    "UDP association expired due to inactivity"
+                );
+                break;
+            }
             incoming = receiver.recv() => {
                 let Some((peer, packet)) = incoming else { break };
+                idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE_TIMEOUT);
                 client_peer = Some(peer);
                 match parse_udp_destination(&packet) {
                     Ok((host, port, payload)) => {
-                        match lookup_host((host.as_str(), port)).await {
-                            Ok(addresses) => {
-                                let prefer_ipv4 = remote_socket
-                                    .local_addr()
-                                    .map(|address| address.is_ipv4())
-                                    .unwrap_or(true);
+                        let prefer_ipv4 = remote_socket
+                            .local_addr()
+                            .map(|address| address.is_ipv4())
+                            .unwrap_or(true);
+                        match timeout(Duration::from_secs(5), lookup_host((host.as_str(), port))).await {
+                            Ok(Ok(addresses)) => {
                                 let destination = addresses
                                     .filter(|address| address.is_ipv4() == prefer_ipv4)
                                     .next();
                                 if let Some(destination) = destination {
-                                    if let Err(err) = remote_socket.send_to(payload, destination).await {
-                                        debug!(%destination, error = %err, "UDP destination send failed");
+                                    match remote_socket.send_to(payload, destination).await {
+                                        Ok(size) => {
+                                            uploaded_bytes += size as u64;
+                                            uploaded_packets += 1;
+                                        }
+                                        Err(err) => debug!(%destination, error = %err, "UDP destination send failed"),
                                     }
                                 } else {
                                     debug!(%host, port, "UDP destination has no address matching relay socket family");
                                 }
                             }
-                            Err(err) => debug!(%host, port, error = %err, "UDP destination lookup failed"),
+                            Ok(Err(err)) => debug!(%host, port, error = %err, "UDP destination lookup failed"),
+                            Err(_) => debug!(%host, port, "UDP destination lookup timed out"),
                         }
                     }
                     Err(err) => debug!(error = %err, "invalid UDP relay datagram"),
@@ -513,14 +546,19 @@ async fn run_udp_session(
             received = remote_socket.recv_from(&mut buffer) => {
                 match received {
                     Ok((size, source)) => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE_TIMEOUT);
                         if let Some(client) = client_peer {
                             let packet = build_udp_response(source, &buffer[..size]);
                             let mut framed = Vec::with_capacity(4 + UDP_SESSION_ID_LEN + packet.len());
                             framed.extend_from_slice(UDP_PROTOCOL_MAGIC);
                             framed.extend_from_slice(&session_id);
                             framed.extend_from_slice(&packet);
-                            if let Err(err) = shared_socket.send_to(&framed, client).await {
-                                debug!(%client, error = %err, "failed to return UDP datagram");
+                            match shared_socket.send_to(&framed, client).await {
+                                Ok(_) => {
+                                    downloaded_bytes += size as u64;
+                                    downloaded_packets += 1;
+                                }
+                                Err(err) => debug!(%client, error = %err, "failed to return UDP datagram"),
                             }
                         }
                     }
@@ -532,6 +570,15 @@ async fn run_udp_session(
             }
         }
     }
+
+    sessions.lock().await.remove(&session_id);
+    info!(
+        uploaded_bytes,
+        downloaded_bytes,
+        uploaded_packets,
+        downloaded_packets,
+        "UDP association closed"
+    );
 }
 
 fn parse_udp_destination(packet: &[u8]) -> Result<(String, u16, &[u8])> {
