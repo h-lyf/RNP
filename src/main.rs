@@ -6,18 +6,19 @@ use rustls::{
 };
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::BufReader,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{lookup_host, TcpListener, TcpStream, UdpSocket},
     signal,
-    sync::Semaphore,
+    sync::{mpsc, Mutex, Semaphore},
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -31,6 +32,9 @@ const MAX_TOKEN_LEN: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONNECTIONS: usize = 256;
+const UDP_PROTOCOL_MAGIC: &[u8; 4] = b"RNU1";
+const UDP_SESSION_ID_LEN: usize = 16;
+const UDP_SESSION_QUEUE: usize = 128;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +75,13 @@ impl Config {
     }
 }
 
+struct UdpSession {
+    peer_ip: IpAddr,
+    sender: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+}
+
+type UdpSessions = Arc<Mutex<HashMap<[u8; UDP_SESSION_ID_LEN], UdpSession>>>;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = Config::load()?;
@@ -88,13 +99,16 @@ async fn main() -> Result<()> {
     let tcp = TcpListener::bind(address)
         .await
         .with_context(|| format!("failed to bind TCP on {address}"))?;
-    let udp = UdpSocket::bind(address)
-        .await
-        .with_context(|| format!("failed to bind UDP on {address}"))?;
+    let udp = Arc::new(
+        UdpSocket::bind(address)
+            .await
+            .with_context(|| format!("failed to bind UDP on {address}"))?,
+    );
+    let udp_sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
 
     info!(%address, "RNP secure transport server started");
     info!("TCP listener ready (TLS 1.3)");
-    info!("UDP listener ready (QUIC not enabled in this phase)");
+    info!("UDP listener ready (authenticated UDP relay)");
     info!("Authentication is enabled");
 
     let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -103,8 +117,10 @@ async fn main() -> Result<()> {
         tls_acceptor,
         Arc::new(auth_token),
         connection_slots,
+        Arc::clone(&udp),
+        Arc::clone(&udp_sessions),
     ));
-    let udp_task = tokio::spawn(run_udp(udp));
+    let udp_task = tokio::spawn(run_udp(udp, udp_sessions));
 
     tokio::select! {
         result = tcp_task => {
@@ -156,6 +172,8 @@ async fn run_tcp(
     acceptor: TlsAcceptor,
     token: Arc<Vec<u8>>,
     slots: Arc<Semaphore>,
+    udp_socket: Arc<UdpSocket>,
+    udp_sessions: UdpSessions,
 ) {
     loop {
         match listener.accept().await {
@@ -170,9 +188,13 @@ async fn run_tcp(
                 };
                 let acceptor = acceptor.clone();
                 let token = Arc::clone(&token);
+                let udp_socket = Arc::clone(&udp_socket);
+                let udp_sessions = Arc::clone(&udp_sessions);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(err) = handle_tcp(stream, peer, acceptor, token).await {
+                    if let Err(err) = handle_tcp(
+                        stream, peer, acceptor, token, udp_socket, udp_sessions
+                    ).await {
                         debug!(%peer, error = %err, "connection closed");
                     }
                 });
@@ -187,6 +209,8 @@ async fn handle_tcp(
     peer: SocketAddr,
     acceptor: TlsAcceptor,
     expected_token: Arc<Vec<u8>>,
+    udp_socket: Arc<UdpSocket>,
+    udp_sessions: UdpSessions,
 ) -> Result<()> {
     let mut tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
         .await
@@ -199,6 +223,20 @@ async fn handle_tcp(
     }
 
     info!(%peer, "TLS 1.3 client authenticated");
+    let command = timeout(HANDSHAKE_TIMEOUT, tls.read_u8())
+        .await
+        .context("protocol command timed out")??;
+    match command {
+        0x01 => handle_tcp_connect(tls, peer).await,
+        0x03 => handle_udp_associate(tls, peer, udp_socket, udp_sessions).await,
+        _ => bail!("unsupported RNP command"),
+    }
+}
+
+async fn handle_tcp_connect(
+    mut tls: TlsStream<TcpStream>,
+    peer: SocketAddr,
+) -> Result<()> {
     // Apply one deadline to the complete destination frame, not only its first byte.
     let (host, port) = timeout(HANDSHAKE_TIMEOUT, read_destination(&mut tls))
         .await
@@ -337,16 +375,199 @@ fn format_destination(host: &str, port: u16) -> String {
     }
 }
 
-async fn run_udp(socket: UdpSocket) {
-    let mut buffer = [0_u8; 2048];
+async fn handle_udp_associate(
+    mut tls: TlsStream<TcpStream>,
+    peer: SocketAddr,
+    shared_socket: Arc<UdpSocket>,
+    sessions: UdpSessions,
+) -> Result<()> {
+    let mut session_id = [0_u8; UDP_SESSION_ID_LEN];
+    getrandom::fill(&mut session_id).context("failed to generate UDP session ID")?;
+    let (sender, receiver) = mpsc::channel(UDP_SESSION_QUEUE);
+    sessions.lock().await.insert(
+        session_id,
+        UdpSession { peer_ip: peer.ip(), sender },
+    );
+
+    let mut response = [0_u8; 1 + UDP_SESSION_ID_LEN];
+    response[0] = 0;
+    response[1..].copy_from_slice(&session_id);
+    if let Err(err) = tls.write_all(&response).await {
+        sessions.lock().await.remove(&session_id);
+        return Err(err).context("failed to send UDP association response");
+    }
+    tls.flush().await?;
+
+    info!(%peer, "UDP association established");
+    let worker_socket = Arc::clone(&shared_socket);
+    let worker = tokio::spawn(async move {
+        run_udp_session(worker_socket, session_id, receiver).await;
+    });
+
+    let mut control = [0_u8; 1];
+    loop {
+        match tls.read(&mut control).await {
+            Ok(0) => break,
+            Ok(_) => {
+                warn!(%peer, "unexpected data on UDP association control stream");
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                sessions.lock().await.remove(&session_id);
+                worker.abort();
+                return Err(err).context("UDP association control stream failed");
+            }
+        }
+    }
+
+    sessions.lock().await.remove(&session_id);
+    worker.abort();
+    info!(%peer, "UDP association closed");
+    Ok(())
+}
+
+async fn run_udp(socket: Arc<UdpSocket>, sessions: UdpSessions) {
+    let mut buffer = vec![0_u8; 65_535];
     loop {
         match socket.recv_from(&mut buffer).await {
             Ok((size, peer)) => {
-                debug!(%peer, size, "UDP datagram received; QUIC is not enabled yet");
+                if size < 4 + UDP_SESSION_ID_LEN + 1 || &buffer[..4] != UDP_PROTOCOL_MAGIC {
+                    continue;
+                }
+                let mut session_id = [0_u8; UDP_SESSION_ID_LEN];
+                session_id.copy_from_slice(&buffer[4..4 + UDP_SESSION_ID_LEN]);
+                let payload = buffer[4 + UDP_SESSION_ID_LEN..size].to_vec();
+                let sender = {
+                    let map = sessions.lock().await;
+                    map.get(&session_id)
+                        .filter(|session| session.peer_ip == peer.ip())
+                        .map(|session| session.sender.clone())
+                };
+                if let Some(sender) = sender {
+                    if sender.try_send((peer, payload)).is_err() {
+                        debug!(%peer, "UDP session queue full; datagram dropped");
+                    }
+                }
             }
             Err(err) => error!(error = %err, "UDP receive failed"),
         }
     }
+}
+
+async fn run_udp_session(
+    shared_socket: Arc<UdpSocket>,
+    session_id: [u8; UDP_SESSION_ID_LEN],
+    mut receiver: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+) {
+    let bind_addr = if shared_socket.local_addr().map(|a| a.is_ipv4()).unwrap_or(true) {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let remote_socket = match UdpSocket::bind(bind_addr).await {
+        Ok(socket) => socket,
+        Err(err) => {
+            error!(error = %err, "failed to bind UDP relay socket");
+            return;
+        }
+    };
+    let mut client_peer = None;
+    let mut buffer = vec![0_u8; 65_507];
+
+    loop {
+        tokio::select! {
+            incoming = receiver.recv() => {
+                let Some((peer, packet)) = incoming else { break };
+                client_peer = Some(peer);
+                match parse_udp_destination(&packet) {
+                    Ok((host, port, payload)) => {
+                        match lookup_host((host.as_str(), port)).await {
+                            Ok(mut addresses) => {
+                                if let Some(destination) = addresses.next() {
+                                    if let Err(err) = remote_socket.send_to(payload, destination).await {
+                                        debug!(%destination, error = %err, "UDP destination send failed");
+                                    }
+                                } else {
+                                    debug!(%host, port, "UDP destination resolved to no addresses");
+                                }
+                            }
+                            Err(err) => debug!(%host, port, error = %err, "UDP destination lookup failed"),
+                        }
+                    }
+                    Err(err) => debug!(error = %err, "invalid UDP relay datagram"),
+                }
+            }
+            received = remote_socket.recv_from(&mut buffer) => {
+                match received {
+                    Ok((size, source)) => {
+                        if let Some(client) = client_peer {
+                            let packet = build_udp_response(source, &buffer[..size]);
+                            let mut framed = Vec::with_capacity(4 + UDP_SESSION_ID_LEN + packet.len());
+                            framed.extend_from_slice(UDP_PROTOCOL_MAGIC);
+                            framed.extend_from_slice(&session_id);
+                            framed.extend_from_slice(&packet);
+                            if let Err(err) = shared_socket.send_to(&framed, client).await {
+                                debug!(%client, error = %err, "failed to return UDP datagram");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        error!(error = %err, "UDP relay receive failed");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_udp_destination(packet: &[u8]) -> Result<(String, u16, &[u8])> {
+    if packet.len() < 1 + 2 {
+        bail!("UDP packet is too short");
+    }
+    let atyp = packet[0];
+    let (host, offset) = match atyp {
+        1 => {
+            if packet.len() < 1 + 4 + 2 { bail!("truncated IPv4 UDP address"); }
+            (std::net::Ipv4Addr::new(packet[1], packet[2], packet[3], packet[4]).to_string(), 5)
+        }
+        3 => {
+            if packet.len() < 2 { bail!("truncated UDP domain length"); }
+            let len = usize::from(packet[1]);
+            if len == 0 || packet.len() < 2 + len + 2 { bail!("invalid UDP domain length"); }
+            let host = std::str::from_utf8(&packet[2..2 + len]).context("UDP domain is not UTF-8")?;
+            (host.to_owned(), 2 + len)
+        }
+        4 => {
+            if packet.len() < 1 + 16 + 2 { bail!("truncated IPv6 UDP address"); }
+            let mut bytes = [0_u8; 16];
+            bytes.copy_from_slice(&packet[1..17]);
+            (std::net::Ipv6Addr::from(bytes).to_string(), 17)
+        }
+        _ => bail!("unsupported UDP address type"),
+    };
+    let port = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+    if port == 0 { bail!("UDP destination port cannot be zero"); }
+    Ok((host, port, &packet[offset + 2..]))
+}
+
+fn build_udp_response(source: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(3 + 1 + 16 + 2 + payload.len());
+    packet.extend_from_slice(&[0, 0, 0]);
+    match source.ip() {
+        IpAddr::V4(ip) => {
+            packet.push(1);
+            packet.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            packet.push(4);
+            packet.extend_from_slice(&ip.octets());
+        }
+    }
+    packet.extend_from_slice(&source.port().to_be_bytes());
+    packet.extend_from_slice(payload);
+    packet
 }
 
 #[cfg(test)]
