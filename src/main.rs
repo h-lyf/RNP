@@ -379,7 +379,8 @@ async fn handle_udp_associate(
     sessions: UdpSessions,
 ) -> Result<()> {
     let mut session_id = [0_u8; UDP_SESSION_ID_LEN];
-    getrandom::fill(&mut session_id).context("failed to generate UDP session ID")?;
+    getrandom::fill(&mut session_id)
+        .map_err(|err| anyhow::anyhow!("failed to generate UDP session ID: {err}"))?;
     let (sender, receiver) = mpsc::channel(UDP_SESSION_QUEUE);
     sessions.lock().await.insert(
         session_id,
