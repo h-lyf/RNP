@@ -180,7 +180,8 @@ async fn handle_tcp(
     let (host, port) = read_destination(&mut tls).await?;
     let destination = format_destination(&host, port);
 
-    let mut remote = match timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port))).await {
+    let mut remote = match timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port))).await
+    {
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) => {
             warn!(%peer, %destination, error = %err, "destination connection failed");
@@ -196,12 +197,15 @@ async fn handle_tcp(
         }
     };
 
-    tls.write_all(&[0]).await.context("failed to acknowledge destination")?;
+    tls.write_all(&[0])
+        .await
+        .context("failed to acknowledge destination")?;
     tls.flush().await?;
     info!(%peer, %destination, "TCP tunnel established");
 
-    let (client_to_remote, remote_to_client) =
-        copy_bidirectional(&mut tls, &mut remote).await.context("TCP forwarding failed")?;
+    let (client_to_remote, remote_to_client) = copy_bidirectional(&mut tls, &mut remote)
+        .await
+        .context("TCP forwarding failed")?;
     info!(%peer, %destination, client_to_remote, remote_to_client, "TCP tunnel closed");
     Ok(())
 }
@@ -271,7 +275,9 @@ async fn read_destination(stream: &mut TlsStream<TcpStream>) -> Result<(String, 
         }
         3 => {
             let len = usize::from(stream.read_u8().await?);
-            if len == 0 { bail!("empty destination domain"); }
+            if len == 0 {
+                bail!("empty destination domain");
+            }
             let mut bytes = vec![0_u8; len];
             stream.read_exact(&mut bytes).await?;
             let domain = String::from_utf8(bytes).context("destination domain is not UTF-8")?;
@@ -287,13 +293,22 @@ async fn read_destination(stream: &mut TlsStream<TcpStream>) -> Result<(String, 
         }
         _ => bail!("unsupported destination address type"),
     };
-    let port = stream.read_u16().await.context("failed to read destination port")?;
-    if port == 0 { bail!("destination port cannot be zero"); }
+    let port = stream
+        .read_u16()
+        .await
+        .context("failed to read destination port")?;
+    if port == 0 {
+        bail!("destination port cannot be zero");
+    }
     Ok((host, port))
 }
 
 fn format_destination(host: &str, port: u16) -> String {
-    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 async fn run_udp(socket: UdpSocket) {
