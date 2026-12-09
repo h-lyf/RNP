@@ -1,16 +1,8 @@
 # RNP Server
 
-RNP server source code for the PingLess Rust container.
+Rust TCP proxy server for the RNP SOCKS5 client. PingLess deploys this branch.
 
 ## PingLess deployment
-
-Configure the PingLess server to use this repository:
-
-- Repository: `https://github.com/h-lyf/RNP`
-- Branch: `server`
-- Docker image: `ghcr.io/ptero-eggs/yolks:rust_latest`
-- Server port: `25573` for both TCP and UDP
-- Auto update: enable `AUTO_UPDATE=1` to pull the latest commit from the checked-out branch.
 
 Keep the provider startup command unchanged:
 
@@ -18,40 +10,11 @@ Keep the provider startup command unchanged:
 if [[ -d .git ]] && [[ ${AUTO_UPDATE} == "1" ]]; then git pull; fi; cargo run --release
 ```
 
-The startup command runs from the repository root. PingLess must deploy the `server` branch.
+Upload the following files into the project root:
 
-## Files to upload
-
-The server reads its configuration from a fixed path; it does not require environment-variable configuration.
-
-Upload these files through the PingLess file manager:
-
-- `config/config.toml` — copy the contents of [config/config.example.toml](config/config.example.toml), then replace the authentication secret.
-- `config/server.crt` — TLS certificate PEM.
-- `config/server.key` — TLS private key PEM.
-
-The resulting container layout is:
-
-```text
-/home/container/
-├── Cargo.toml
-├── src/
-│   └── main.rs
-└── config/
-    ├── config.toml
-    ├── server.crt
-    └── server.key
-```
-
-Generate a strong authentication secret on Fedora:
-
-```bash
-openssl rand -hex 32
-```
-
-Paste the resulting 64-character hexadecimal string into `server.auth_token` in `config/config.toml`. Use the same secret for the future client. Do not commit the real configuration file or private key to GitHub, and do not share the secret in logs or chat.
-
-## Configuration reference
+- `config/config.toml`
+- `config/server.crt`
+- `config/server.key`
 
 Example `config/config.toml`:
 
@@ -67,54 +30,23 @@ auth_token = "REPLACE_WITH_A_RANDOM_64_CHARACTER_HEX_SECRET"
 level = "info"
 ```
 
-| Setting | Description |
-|---|---|
-| `server.bind` | Local bind address; normally `0.0.0.0` |
-| `server.port` | TCP and UDP port; normally `25573` |
-| `server.tls_cert` | TLS certificate PEM path |
-| `server.tls_key` | TLS private key PEM path |
-| `server.auth_token` | Shared secret, 32–256 bytes |
-| `logging.level` | Tracing filter, e.g. `info`, `debug`, or `warn` |
+Generate a token with `openssl rand -hex 32`. Put the same value in the client configuration. Keep the real configuration and private key out of Git.
 
-Paths are resolved relative to the project root (`/home/container`). The configuration file is loaded on every startup. Invalid or missing settings stop startup with an error.
+## Current functionality
 
-## TLS certificate
+- TLS 1.3 over TCP.
+- Shared-token authentication inside TLS, compared in constant time.
+- SOCKS5 TCP CONNECT forwarding for IPv4, IPv6, and domain names.
+- Bidirectional TCP relay.
+- Connection and handshake timeouts.
+- TCP and UDP sockets can bind the same numeric port.
 
-The server loads the certificate and private key from the paths configured in `config/config.toml`. The certificate and private key must be PEM encoded and must match each other. Keep the private key private. The client certificate-verification policy is a separate client-side setting; accepting arbitrary certificates weakens protection against man-in-the-middle attacks.
+Not implemented yet: QUIC, UDP forwarding, SOCKS5 UDP ASSOCIATE, and MUX. The UDP listener remains a placeholder and is not used by the current TCP SOCKS5 client.
 
-## Protocol phase 1
+## Security notes
 
-The TCP listener accepts TLS 1.3 only. After the TLS handshake, the client sends this authentication request inside the encrypted channel:
-
-- 4 bytes: ASCII `RNP1`
-- 2 bytes: unsigned big-endian token length
-- 32–256 bytes: shared authentication token
-
-The server responds with 5 bytes:
-
-- 4 bytes: ASCII `RNP1`
-- 1 byte: status (`0` accepted, `1` rejected)
-
-The server compares tokens in constant time and applies a 10-second handshake/authentication timeout. The shared token is never transmitted outside TLS.
-
-## Current implementation status
-
-Implemented:
-- TCP and UDP listeners sharing port `25573`
-- TOML file-based runtime configuration
-- TLS 1.3 server handshake on TCP
-- Shared-secret authentication inside TLS
-- Protocol magic/version marker and bounded token length
-- Handshake and authentication timeouts
-
-Not implemented yet:
-- QUIC over UDP
-- TCP/UDP proxy forwarding
-- Multiplexing (MUX)
-- Client executable
-
-This is a secure-handshake milestone, not yet a usable proxy. UDP currently remains a listener-only placeholder.
+The SOCKS5 client should listen only on loopback. Anyone holding the shared token can request outbound TCP connections through this server, so keep the token private and protect the PingLess configuration. Consider network-level destination restrictions if this server is exposed to untrusted users.
 
 ## GitHub Actions
 
-Pushes and pull requests targeting `server` run formatting checks, tests, and a Linux x86_64 server build. After a successful push build, the workflow updates the existing `rnp` Git tag and GitHub Release in place.
+Pushes to `server` run formatting, tests, and a Linux x86_64 build. The workflow updates the stable `rnp` release in place while preserving client assets.

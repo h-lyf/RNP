@@ -14,7 +14,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream, UdpSocket},
     signal,
     time::timeout,
@@ -28,6 +28,7 @@ const PROTOCOL_MAGIC: &[u8; 4] = b"RNP1";
 const MIN_TOKEN_LEN: usize = 32;
 const MAX_TOKEN_LEN: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,16 +171,38 @@ async fn handle_tcp(
         .context("TLS handshake timed out")?
         .context("TLS handshake failed")?;
 
-    if authenticate(&mut tls, expected_token.as_slice()).await? {
-        info!(%peer, "TLS 1.3 client authenticated");
-        // This phase validates the secure channel only. Proxy forwarding is not implemented yet.
-        tls.flush()
-            .await
-            .context("failed to flush authentication response")?;
-    } else {
+    if !authenticate(&mut tls, expected_token.as_slice()).await? {
         warn!(%peer, "client authentication rejected");
+        return Ok(());
     }
 
+    info!(%peer, "TLS 1.3 client authenticated");
+    let (host, port) = read_destination(&mut tls).await?;
+    let destination = format_destination(&host, port);
+
+    let mut remote = match timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            warn!(%peer, %destination, error = %err, "destination connection failed");
+            tls.write_all(&[1]).await?;
+            tls.flush().await?;
+            return Ok(());
+        }
+        Err(_) => {
+            warn!(%peer, %destination, "destination connection timed out");
+            tls.write_all(&[1]).await?;
+            tls.flush().await?;
+            return Ok(());
+        }
+    };
+
+    tls.write_all(&[0]).await.context("failed to acknowledge destination")?;
+    tls.flush().await?;
+    info!(%peer, %destination, "TCP tunnel established");
+
+    let (client_to_remote, remote_to_client) =
+        copy_bidirectional(&mut tls, &mut remote).await.context("TCP forwarding failed")?;
+    info!(%peer, %destination, client_to_remote, remote_to_client, "TCP tunnel closed");
     Ok(())
 }
 
@@ -234,6 +257,43 @@ async fn read_auth_request(stream: &mut TlsStream<TcpStream>) -> Result<Option<V
         .await
         .context("failed to read authentication token")?;
     Ok(Some(token))
+}
+
+async fn read_destination(stream: &mut TlsStream<TcpStream>) -> Result<(String, u16)> {
+    let atyp = timeout(HANDSHAKE_TIMEOUT, stream.read_u8())
+        .await
+        .context("destination request timed out")??;
+    let host = match atyp {
+        1 => {
+            let mut bytes = [0_u8; 4];
+            stream.read_exact(&mut bytes).await?;
+            std::net::Ipv4Addr::from(bytes).to_string()
+        }
+        3 => {
+            let len = usize::from(stream.read_u8().await?);
+            if len == 0 { bail!("empty destination domain"); }
+            let mut bytes = vec![0_u8; len];
+            stream.read_exact(&mut bytes).await?;
+            let domain = String::from_utf8(bytes).context("destination domain is not UTF-8")?;
+            if domain.is_empty() || domain.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+                bail!("invalid destination domain");
+            }
+            domain
+        }
+        4 => {
+            let mut bytes = [0_u8; 16];
+            stream.read_exact(&mut bytes).await?;
+            std::net::Ipv6Addr::from(bytes).to_string()
+        }
+        _ => bail!("unsupported destination address type"),
+    };
+    let port = stream.read_u16().await.context("failed to read destination port")?;
+    if port == 0 { bail!("destination port cannot be zero"); }
+    Ok((host, port))
+}
+
+fn format_destination(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
 async fn run_udp(socket: UdpSocket) {

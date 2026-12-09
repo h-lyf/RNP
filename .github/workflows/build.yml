@@ -1,5 +1,9 @@
 name: Build and Release Server
 
+concurrency:
+  group: rnp-stable-release
+  cancel-in-progress: false
+
 on:
   push:
     branches: [server]
