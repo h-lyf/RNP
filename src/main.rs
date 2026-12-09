@@ -1,84 +1,214 @@
-use anyhow::{Context, Result};
-use std::{env, net::SocketAddr};
+use anyhow::{Context, Result, bail};
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName, version::TLS13};
+use serde::Deserialize;
+use std::{fs::{self, File}, io::BufReader, net::{IpAddr, SocketAddr}, sync::Arc, time::Duration};
 use tokio::{
-    net::{TcpListener, UdpSocket},
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    net::{TcpListener, TcpStream, lookup_host},
     signal,
+    sync::Semaphore,
+    time::timeout,
 };
-use tracing::{error, info, warn};
+use tokio_rustls::{TlsConnector, client::TlsStream};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
+
+const CONFIG_PATH: &str = "config/client.toml";
+const MAGIC: &[u8; 4] = b"RNP1";
+const MAX_CONNECTIONS: usize = 256;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_DOMAIN_LEN: usize = 255;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config { client: ClientSettings, logging: LoggingSettings }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientSettings {
+    listen: String,
+    server_addr: String,
+    server_name: String,
+    tls_ca: String,
+    auth_token: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoggingSettings { level: String }
+
+impl Config {
+    fn load() -> Result<Self> {
+        let data = fs::read_to_string(CONFIG_PATH)
+            .with_context(|| format!("failed to read {CONFIG_PATH}"))?;
+        let config: Self = toml::from_str(&data).context("invalid client TOML configuration")?;
+        if !(32..=256).contains(&config.client.auth_token.len()) {
+            bail!("client.auth_token must contain 32 to 256 bytes");
+        }
+        if config.client.server_name.trim().is_empty() {
+            bail!("client.server_name cannot be empty");
+        }
+        Ok(config)
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let config = Config::load()?;
+    let filter = EnvFilter::try_new(&config.logging.level).context("invalid logging.level")?;
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let bind_ip = env::var("RNP_BIND").unwrap_or_else(|_| "0.0.0.0".to_string());
-    let port: u16 = env::var("RNP_PORT")
-        .unwrap_or_else(|_| "25573".to_string())
-        .parse()
-        .context("RNP_PORT must be a valid TCP/UDP port")?;
-    let address: SocketAddr = format!("{bind_ip}:{port}")
-        .parse()
-        .context("invalid RNP_BIND/RNP_PORT address")?;
+    let tls = build_tls_connector(&config.client.tls_ca)?;
+    let listen: SocketAddr = config.client.listen.parse().context("client.listen must be a socket address")?;
+    let server_addr = config.client.server_addr.clone();
+    let server_name = config.client.server_name.clone();
+    let token = Arc::new(config.client.auth_token.into_bytes());
 
-    // TCP and UDP use independent transport namespaces and may share the same port.
-    let tcp = TcpListener::bind(address)
-        .await
-        .with_context(|| format!("failed to bind TCP on {address}"))?;
-    let udp = UdpSocket::bind(address)
-        .await
-        .with_context(|| format!("failed to bind UDP on {address}"))?;
+    let listener = TcpListener::bind(listen).await.with_context(|| format!("cannot bind SOCKS5 listener at {listen}"))?;
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    info!(%listen, server = %server_addr, "RNP SOCKS5 client listening");
 
-    info!(%address, "RNP transport bootstrap started");
-    info!("TCP listener ready");
-    info!("UDP listener ready");
-    warn!(
-        "Bootstrap build only validates container networking; application encryption, authentication, and forwarding are not implemented yet."
-    );
-
-    let tcp_task = tokio::spawn(async move {
-        loop {
-            match tcp.accept().await {
+    loop {
+        tokio::select! {
+            result = listener.accept() => match result {
                 Ok((stream, peer)) => {
-                    info!(%peer, "TCP connection accepted (bootstrap only)");
-                    drop(stream);
+                    let permit = match Arc::clone(&slots).try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => { warn!(%peer, "connection limit reached"); continue; }
+                    };
+                    let tls = tls.clone();
+                    let server_addr = server_addr.clone();
+                    let server_name = server_name.clone();
+                    let token = Arc::clone(&token);
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(err) = handle_socks(stream, &server_addr, &server_name, token.as_slice(), tls).await {
+                            debug!(%peer, error = %err, "SOCKS5 session closed");
+                        }
+                    });
                 }
-                Err(err) => error!(error = %err, "TCP accept failed"),
+                Err(err) => error!(error = %err, "SOCKS5 accept failed"),
+            },
+            result = signal::ctrl_c() => {
+                result.context("failed to listen for Ctrl-C")?;
+                info!("shutdown requested");
+                break;
             }
-        }
-    });
-
-    let udp_task = tokio::spawn(async move {
-        let mut buffer = [0_u8; 2048];
-        loop {
-            match udp.recv_from(&mut buffer).await {
-                Ok((size, peer)) => {
-                    info!(%peer, size, "UDP datagram received (bootstrap only; not forwarded)");
-                }
-                Err(err) => error!(error = %err, "UDP receive failed"),
-            }
-        }
-    });
-
-    tokio::select! {
-        result = tcp_task => {
-            if let Err(err) = result {
-                error!(error = %err, "TCP task terminated");
-            }
-        }
-        result = udp_task => {
-            if let Err(err) = result {
-                error!(error = %err, "UDP task terminated");
-            }
-        }
-        result = signal::ctrl_c() => {
-            result.context("failed to listen for Ctrl-C")?;
-            info!("shutdown signal received");
         }
     }
-
     Ok(())
+}
+
+fn build_tls_connector(ca_path: &str) -> Result<TlsConnector> {
+    let file = File::open(ca_path).with_context(|| format!("cannot open CA certificate: {ca_path}"))?;
+    let certs = rustls_pemfile::certs(&mut BufReader::new(file))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("invalid CA certificate PEM")?;
+    if certs.is_empty() { bail!("CA certificate file contains no certificates"); }
+    let mut roots = RootCertStore::empty();
+    for cert in certs { roots.add(cert).context("failed to add CA certificate")?; }
+    let config = ClientConfig::builder_with_protocol_versions(&[&TLS13])
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+async fn handle_socks(
+    mut local: TcpStream,
+    server_addr: &str,
+    server_name: &str,
+    token: &[u8],
+    connector: TlsConnector,
+) -> Result<()> {
+    let mut greeting = [0_u8; 2];
+    timeout(IO_TIMEOUT, local.read_exact(&mut greeting)).await.context("SOCKS greeting timeout")??;
+    if greeting[0] != 5 { bail!("unsupported SOCKS version"); }
+    let mut methods = vec![0_u8; usize::from(greeting[1])];
+    timeout(IO_TIMEOUT, local.read_exact(&mut methods)).await.context("SOCKS methods timeout")??;
+    if !methods.contains(&0) {
+        local.write_all(&[5, 0xff]).await?;
+        bail!("client does not offer no-authentication method");
+    }
+    local.write_all(&[5, 0]).await?;
+
+    let mut header = [0_u8; 4];
+    timeout(IO_TIMEOUT, local.read_exact(&mut header)).await.context("SOCKS request timeout")??;
+    if header[0] != 5 { bail!("invalid SOCKS request version"); }
+    if header[1] != 1 {
+        send_socks_reply(&mut local, 7).await?;
+        bail!("only SOCKS5 CONNECT is supported");
+    }
+    if header[2] != 0 {
+        send_socks_reply(&mut local, 1).await?;
+        bail!("reserved SOCKS field is not zero");
+    }
+    let (atyp, address) = read_socks_address(&mut local, header[3]).await?;
+    let port = timeout(IO_TIMEOUT, local.read_u16()).await.context("SOCKS port timeout")??;
+    if port == 0 { send_socks_reply(&mut local, 1).await?; bail!("destination port is zero"); }
+
+    let remote = connect_server(server_addr).await?;
+    let name = ServerName::try_from(server_name.to_owned()).context("invalid TLS server_name")?;
+    let mut tls = timeout(IO_TIMEOUT, connector.connect(name, remote)).await.context("TLS handshake timeout")??;
+
+    let token_len = u16::try_from(token.len()).context("token is too long")?;
+    tls.write_all(MAGIC).await?;
+    tls.write_u16(token_len).await?;
+    tls.write_all(token).await?;
+    tls.flush().await?;
+
+    let mut response = [0_u8; 5];
+    timeout(IO_TIMEOUT, tls.read_exact(&mut response)).await.context("authentication response timeout")??;
+    if &response[..4] != MAGIC { bail!("server returned invalid protocol magic"); }
+    if response[4] != 0 { bail!("server rejected authentication token"); }
+
+    tls.write_u8(atyp).await?;
+    tls.write_all(&address).await?;
+    tls.write_u16(port).await?;
+    tls.flush().await?;
+    let status = timeout(IO_TIMEOUT, tls.read_u8()).await.context("destination response timeout")??;
+    if status != 0 {
+        send_socks_reply(&mut local, 5).await?;
+        bail!("server could not connect to destination");
+    }
+    send_socks_reply(&mut local, 0).await?;
+    let (up, down) = copy_bidirectional(&mut local, &mut tls).await.context("SOCKS relay failed")?;
+    debug!(uploaded = up, downloaded = down, "SOCKS tunnel finished");
+    Ok(())
+}
+
+async fn read_socks_address(stream: &mut TcpStream, atyp: u8) -> Result<(u8, Vec<u8>)> {
+    match atyp {
+        1 => { let mut b = vec![0; 4]; timeout(IO_TIMEOUT, stream.read_exact(&mut b)).await.context("IPv4 read timeout")??; Ok((1, b)) }
+        4 => { let mut b = vec![0; 16]; timeout(IO_TIMEOUT, stream.read_exact(&mut b)).await.context("IPv6 read timeout")??; Ok((4, b)) }
+        3 => {
+            let len = timeout(IO_TIMEOUT, stream.read_u8()).await.context("domain length timeout")?? as usize;
+            if len == 0 || len > MAX_DOMAIN_LEN { bail!("invalid SOCKS domain length"); }
+            let mut b = vec![0; len];
+            timeout(IO_TIMEOUT, stream.read_exact(&mut b)).await.context("domain read timeout")??;
+            if !b.is_ascii() || b.iter().any(|c| *c <= 0x20 || *c == 0x7f) { bail!("SOCKS domain must be valid ASCII/IDNA"); }
+            let mut encoded = Vec::with_capacity(len + 1);
+            encoded.push(len as u8);
+            encoded.extend_from_slice(&b);
+            Ok((3, encoded))
+        }
+        _ => bail!("unsupported SOCKS address type"),
+    }
+}
+
+async fn send_socks_reply(stream: &mut TcpStream, code: u8) -> Result<()> {
+    stream.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn connect_server(address: &str) -> Result<TcpStream> {
+    let mut addrs = timeout(IO_TIMEOUT, lookup_host(address)).await.context("server DNS lookup timeout")??;
+    let mut last_error = None;
+    while let Some(addr) = addrs.next() {
+        match timeout(IO_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => last_error = Some(err),
+            Err(_) => last_error = Some(std::io::Error::new(std::io::ErrorKind::TimedOut, "server connection timeout")),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "server address resolved to no IP addresses"))).context("failed to connect to RNP server")
 }

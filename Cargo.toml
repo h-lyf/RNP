@@ -1,17 +1,22 @@
 [package]
-name = "rnp"
+name = "rnp-client"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-default-run = "rnp-server"
+default-run = "rnp-client"
 
 [[bin]]
-name = "rnp-server"
+name = "rnp-client"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "io-util", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

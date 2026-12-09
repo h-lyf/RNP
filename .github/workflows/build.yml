@@ -1,10 +1,14 @@
-name: Build and Release
+name: Build and Release Client
+
+concurrency:
+  group: rnp-stable-release
+  cancel-in-progress: false
 
 on:
   push:
-    branches: [main]
+    branches: [client]
   pull_request:
-    branches: [main]
+    branches: [client]
   workflow_dispatch:
 
 permissions:
@@ -14,9 +18,10 @@ jobs:
   linux-x86_64:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout client branch
         uses: actions/checkout@v4
         with:
+          ref: client
           fetch-depth: 0
 
       - name: Install stable Rust
@@ -34,29 +39,26 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
-      - name: Build server for PingLess Rust container
-        run: cargo build --release --locked --bin rnp-server
+      - name: Build SOCKS5 client
+        run: cargo build --release --locked --bin rnp-client
 
       - name: Prepare release files
         shell: bash
         run: |
           mkdir -p dist
-          install -m 755 target/release/rnp-server dist/rnp-server-linux-x86_64
+          install -m 755 target/release/rnp-client dist/rnp-client-linux-x86_64
           cd dist
-          sha256sum rnp-server-linux-x86_64 > SHA256SUMS
+          sha256sum rnp-client-linux-x86_64 > SHA256SUMS-client
           {
             echo "Project: RNP"
+            echo "Branch: client"
             echo "Commit: ${GITHUB_SHA}"
             echo "Target: x86_64-unknown-linux-gnu"
             echo "Built by: GitHub Actions"
-          } > BUILD-INFO.txt
+          } > BUILD-INFO-client.txt
 
-      # Match the ProcessPanel publishing model: one permanent tag/release,
-      # moved to the latest successful main build and updated in place.
-      - name: Move the stable release tag to this commit
+      - name: Move the stable release tag to this client commit
         if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -71,13 +73,13 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: RNP
           body: |
-            Automatically updated from the latest successful build on the main branch.
+            Automatically updated from the latest successful client or server build.
 
-            This release contains the RNP Linux x86_64 server binary for the PingLess Rust container.
+            Linux x86_64 binaries are provided as separate release assets.
           draft: false
           prerelease: false
           overwrite_files: true
           files: |
-            dist/rnp-server-linux-x86_64
-            dist/SHA256SUMS
-            dist/BUILD-INFO.txt
+            dist/rnp-client-linux-x86_64
+            dist/SHA256SUMS-client
+            dist/BUILD-INFO-client.txt
