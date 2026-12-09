@@ -19,6 +19,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket, lookup_host},
     signal,
     sync::{Mutex, Semaphore, mpsc},
+    task::JoinSet,
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -37,6 +38,11 @@ const UDP_SESSION_ID_LEN: usize = 16;
 const UDP_SESSION_QUEUE: usize = 128;
 const MAX_UDP_SESSIONS: usize = 256;
 const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_UDP_DATAGRAM_SIZE: usize = 65_507;
+const UDP_FRAME_OVERHEAD: usize = 4 + UDP_SESSION_ID_LEN;
+const MAX_UDP_INNER_PACKET_SIZE: usize = MAX_UDP_DATAGRAM_SIZE - UDP_FRAME_OVERHEAD;
+const MAX_UDP_RESPONSE_PAYLOAD: usize = MAX_UDP_INNER_PACKET_SIZE - 22;
+const MAX_PENDING_UDP_DNS: usize = 32;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -489,7 +495,7 @@ async fn run_udp_session(
         }
     };
     let mut client_peer = None;
-    let mut buffer = vec![0_u8; 65_507];
+    let mut buffer = vec![0_u8; MAX_UDP_DATAGRAM_SIZE];
     let mut uploaded_bytes = 0_u64;
     let mut downloaded_bytes = 0_u64;
     let mut uploaded_packets = 0_u64;
@@ -500,6 +506,9 @@ async fn run_udp_session(
     report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let idle = tokio::time::sleep(UDP_SESSION_IDLE_TIMEOUT);
     tokio::pin!(idle);
+    // DNS lookups run independently so a slow resolver cannot block UDP replies.
+    let mut dns_tasks: JoinSet<(String, u16, std::result::Result<(SocketAddr, Vec<u8>), String>)> =
+        JoinSet::new();
 
     loop {
         tokio::select! {
@@ -526,47 +535,87 @@ async fn run_udp_session(
             }
             incoming = receiver.recv() => {
                 let Some((peer, packet)) = incoming else { break };
+                if packet.len() > MAX_UDP_INNER_PACKET_SIZE {
+                    warn!(
+                        packet_bytes = packet.len(),
+                        max_bytes = MAX_UDP_INNER_PACKET_SIZE,
+                        "dropped oversized UDP relay datagram"
+                    );
+                    continue;
+                }
                 received_from_client_bytes += packet.len() as u64;
                 received_from_client_packets += 1;
                 idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE_TIMEOUT);
                 client_peer = Some(peer);
+
                 match parse_udp_destination(&packet) {
                     Ok((host, port, payload)) => {
+                        if dns_tasks.len() >= MAX_PENDING_UDP_DNS {
+                            warn!(
+                                pending = dns_tasks.len(),
+                                limit = MAX_PENDING_UDP_DNS,
+                                "UDP DNS task limit reached; datagram dropped"
+                            );
+                            continue;
+                        }
+                        let payload = payload.to_vec();
                         let prefer_ipv4 = remote_socket
                             .local_addr()
                             .map(|address| address.is_ipv4())
                             .unwrap_or(true);
-                        match timeout(Duration::from_secs(5), lookup_host((host.as_str(), port))).await {
-                            Ok(Ok(addresses)) => {
-                                let destination = addresses
+                        dns_tasks.spawn(async move {
+                            let result = match timeout(
+                                Duration::from_secs(5),
+                                lookup_host((host.as_str(), port)),
+                            ).await {
+                                Ok(Ok(addresses)) => addresses
                                     .filter(|address| address.is_ipv4() == prefer_ipv4)
-                                    .next();
-                                if let Some(destination) = destination {
-                                    match remote_socket.send_to(payload, destination).await {
-                                        Ok(size) => {
-                                            uploaded_bytes += size as u64;
-                                            uploaded_packets += 1;
-                                        }
-                                        Err(err) => warn!(%destination, error = %err, "UDP destination send failed"),
-                                    }
-                                } else {
-                                    warn!(%host, port, "UDP destination has no address matching relay socket family");
-                                }
-                            }
-                            Ok(Err(err)) => warn!(%host, port, error = %err, "UDP destination lookup failed"),
-                            Err(_) => warn!(%host, port, "UDP destination lookup timed out"),
-                        }
+                                    .next()
+                                    .map(|address| (address, payload))
+                                    .ok_or_else(|| "no destination address matches relay socket family".to_owned()),
+                                Ok(Err(err)) => Err(format!("DNS lookup failed: {err}")),
+                                Err(_) => Err("DNS lookup timed out".to_owned()),
+                            };
+                            (host, port, result)
+                        });
                     }
                     Err(err) => warn!(error = %err, "invalid UDP relay datagram"),
+                }
+            }
+            dns_result = dns_tasks.join_next(), if !dns_tasks.is_empty() => {
+                match dns_result {
+                    Some(Ok((host, port, Ok((destination, payload))))) => {
+                        match remote_socket.send_to(&payload, destination).await {
+                            Ok(size) => {
+                                uploaded_bytes += size as u64;
+                                uploaded_packets += 1;
+                            }
+                            Err(err) => warn!(%destination, error = %err, "UDP destination send failed"),
+                        }
+                    }
+                    Some(Ok((host, port, Err(reason)))) => {
+                        warn!(%host, port, reason, "UDP destination resolution failed");
+                    }
+                    Some(Err(err)) => warn!(error = %err, "UDP DNS task failed"),
+                    None => {}
                 }
             }
             received = remote_socket.recv_from(&mut buffer) => {
                 match received {
                     Ok((size, source)) => {
                         idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE_TIMEOUT);
+                        if size > MAX_UDP_RESPONSE_PAYLOAD {
+                            warn!(
+                                %source,
+                                packet_bytes = size,
+                                max_bytes = MAX_UDP_RESPONSE_PAYLOAD,
+                                "dropped oversized UDP response"
+                            );
+                            continue;
+                        }
                         if let Some(client) = client_peer {
                             let packet = build_udp_response(source, &buffer[..size]);
-                            let mut framed = Vec::with_capacity(4 + UDP_SESSION_ID_LEN + packet.len());
+                            let mut framed = Vec::with_capacity(UDP_FRAME_OVERHEAD + packet.len());
                             framed.extend_from_slice(UDP_PROTOCOL_MAGIC);
                             framed.extend_from_slice(&session_id);
                             framed.extend_from_slice(&packet);
@@ -588,10 +637,14 @@ async fn run_udp_session(
         }
     }
 
+    dns_tasks.abort_all();
     sessions.lock().await.remove(&session_id);
     info!(
         uploaded_bytes,
-        downloaded_bytes, uploaded_packets, downloaded_packets, "UDP association closed"
+        downloaded_bytes,
+        uploaded_packets,
+        downloaded_packets,
+        "UDP association closed"
     );
 }
 
