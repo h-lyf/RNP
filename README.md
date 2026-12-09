@@ -6,7 +6,7 @@ Rust SOCKS5 client for the RNP server.
 
 - Fedora/Linux x86_64 (the GitHub Actions binary targets x86_64 GNU/Linux).
 - An RNP server deployed from the `server` branch.
-- The server's CA certificate and the same authentication token configured on the server.
+- The same authentication token configured on the server.
 
 ## Configuration
 
@@ -16,16 +16,17 @@ Create `config/client.toml`:
 [client]
 listen = "127.0.0.1:1080"
 server_addr = "your-server.example.com:25573"
-# Must match a DNS SAN or IP SAN in the server certificate.
+# Used as TLS SNI only; it is not checked against the server certificate.
 server_name = "your-server.example.com"
-tls_ca = "config/server.crt"
 auth_token = "REPLACE_WITH_THE_SERVER_TOKEN"
 
 [logging]
 level = "info"
 ```
 
-The client validates the server certificate chain against `tls_ca` and validates its identity against `server_name`. Do not disable certificate validation or use a certificate without the matching DNS/IP SAN.
+The client accepts any server certificate, including self-signed certificates without a SAN or a trusted CA. It still verifies the TLS handshake signature using the public key in the presented certificate and restricts the connection to TLS 1.3. The `server_name` setting is used only for TLS SNI; it is not checked against the certificate.
+
+**Security warning:** because the certificate chain and server identity are not authenticated, an active man-in-the-middle can impersonate the server and intercept traffic. TLS still encrypts each connection, but encryption alone does not prove that you connected to the intended server. The shared authentication token is still required by the RNP server.
 
 Keep `config/client.toml` and private credentials out of Git.
 
@@ -48,7 +49,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 
 - SOCKS5 no-authentication on loopback.
 - CONNECT for IPv4, IPv6, and ASCII/IDNA domain names.
-- TLS 1.3 with certificate-chain and server-name validation.
+- TLS 1.3 with encryption and TLS handshake signature verification; server certificate chain and identity are not validated (any self-signed certificate is accepted).
 - Shared-token authentication.
 - Concurrent TCP tunnels (up to 256 local sessions).
 
