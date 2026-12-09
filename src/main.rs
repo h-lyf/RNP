@@ -267,7 +267,10 @@ async fn read_auth_request(stream: &mut TlsStream<TcpStream>) -> Result<Option<V
 }
 
 async fn read_destination(stream: &mut TlsStream<TcpStream>) -> Result<(String, u16)> {
-    let atyp = stream.read_u8().await.context("failed to read destination address type")?;
+    let atyp = stream
+        .read_u8()
+        .await
+        .context("failed to read destination address type")?;
     let host = match atyp {
         1 => {
             let mut bytes = [0_u8; 4];
