@@ -191,7 +191,7 @@ async fn handle_socks(
             send_socks_reply(&mut local, 1).await?;
             bail!("reserved SOCKS field is not zero");
         }
-        return handle_udp_associate(local, server_addr, server_name, token, connector).await;
+        return handle_udp_associate(local, header[3], server_addr, server_name, token, connector).await;
     }
     if header[1] != 1 {
         send_socks_reply(&mut local, 7).await?;
@@ -238,17 +238,18 @@ async fn handle_socks(
 
 async fn handle_udp_associate(
     mut local: TcpStream,
+    requested_atyp: u8,
     server_addr: &str,
     server_name: &str,
     token: &[u8],
     connector: TlsConnector,
 ) -> Result<()> {
-    let _client_requested_bound = read_socks_address(&mut local, 1).await?;
+    let _client_requested_bound = read_socks_address(&mut local, requested_atyp).await?;
     let _client_requested_port = timeout(IO_TIMEOUT, local.read_u16())
         .await.context("UDP ASSOCIATE port timeout")??;
 
-    let udp_bind = if local.local_addr()?.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-    let udp = UdpSocket::bind(udp_bind).await.context("failed to bind local UDP socket")?;
+    let local_ip = local.local_addr()?.ip();
+    let udp = UdpSocket::bind(SocketAddr::new(local_ip, 0)).await.context("failed to bind local UDP socket")?;
     let local_udp = udp.local_addr()?;
 
     let remote = connect_server(server_addr).await?;
@@ -316,15 +317,14 @@ async fn handle_udp_associate(
                             .await.context("failed to return UDP packet to SOCKS application")?;
                     }
                 } else {
-                    let peer = source;
-                    if peer.ip() != local.peer_addr()?.ip() {
-                        debug!(%peer, "ignored UDP packet from a different client IP");
+                    if source.ip() != local.peer_addr()?.ip() {
+                        debug!(%source, "ignored UDP packet from a different client IP");
                         continue;
                     }
                     if size < 4 || udp_buffer[0] != 0 || udp_buffer[1] != 0 || udp_buffer[2] != 0 {
                         continue;
                     }
-                    client_peer = Some(peer);
+                    client_peer = Some(source);
                     let mut framed = Vec::with_capacity(4 + UDP_SESSION_ID_LEN + size - 3);
                     framed.extend_from_slice(UDP_MAGIC);
                     framed.extend_from_slice(session_id);
