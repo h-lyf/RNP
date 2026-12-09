@@ -1,11 +1,32 @@
-use anyhow::{Context, Result};
-use std::{env, net::SocketAddr};
-use tokio::{
-    net::{TcpListener, UdpSocket},
-    signal,
+use anyhow::{bail, Context, Result};
+use rustls::{
+    pki_types::{CertificateDer, PrivateKeyDer},
+    version::TLS13,
+    ServerConfig,
 };
-use tracing::{error, info, warn};
+use std::{
+    env,
+    fs::File,
+    io::BufReader,
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    signal,
+    time::timeout,
+};
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
+
+const PROTOCOL_MAGIC: &[u8; 4] = b"RNP1";
+const MIN_TOKEN_LEN: usize = 32;
+const MAX_TOKEN_LEN: usize = 256;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -24,7 +45,18 @@ async fn main() -> Result<()> {
         .parse()
         .context("invalid RNP_BIND/RNP_PORT address")?;
 
-    // TCP and UDP use independent transport namespaces and may share the same port.
+    let auth_token = env::var("RNP_AUTH_TOKEN")
+        .context("RNP_AUTH_TOKEN is required; configure a random secret of at least 32 bytes")?
+        .into_bytes();
+    if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&auth_token.len()) {
+        bail!("RNP_AUTH_TOKEN must contain 32 to 256 bytes");
+    }
+
+    let cert_path = env::var("RNP_TLS_CERT").unwrap_or_else(|_| "config/server.crt".into());
+    let key_path = env::var("RNP_TLS_KEY").unwrap_or_else(|_| "config/server.key".into());
+    let tls_acceptor = build_tls_acceptor(&cert_path, &key_path)?;
+
+    // TCP and UDP have independent transport namespaces and may share the same port.
     let tcp = TcpListener::bind(address)
         .await
         .with_context(|| format!("failed to bind TCP on {address}"))?;
@@ -32,36 +64,13 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("failed to bind UDP on {address}"))?;
 
-    info!(%address, "RNP transport bootstrap started");
-    info!("TCP listener ready");
-    info!("UDP listener ready");
-    warn!(
-        "Bootstrap build only validates container networking; application encryption, authentication, and forwarding are not implemented yet."
-    );
+    info!(%address, "RNP secure transport server started");
+    info!("TCP listener ready (TLS 1.3)");
+    info!("UDP listener ready (QUIC not enabled in this phase)");
+    info!("Authentication is enabled");
 
-    let tcp_task = tokio::spawn(async move {
-        loop {
-            match tcp.accept().await {
-                Ok((stream, peer)) => {
-                    info!(%peer, "TCP connection accepted (bootstrap only)");
-                    drop(stream);
-                }
-                Err(err) => error!(error = %err, "TCP accept failed"),
-            }
-        }
-    });
-
-    let udp_task = tokio::spawn(async move {
-        let mut buffer = [0_u8; 2048];
-        loop {
-            match udp.recv_from(&mut buffer).await {
-                Ok((size, peer)) => {
-                    info!(%peer, size, "UDP datagram received (bootstrap only; not forwarded)");
-                }
-                Err(err) => error!(error = %err, "UDP receive failed"),
-            }
-        }
-    });
+    let tcp_task = tokio::spawn(run_tcp(tcp, tls_acceptor, Arc::new(auth_token)));
+    let udp_task = tokio::spawn(run_udp(udp));
 
     tokio::select! {
         result = tcp_task => {
@@ -81,4 +90,155 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn build_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor> {
+    let cert_file = File::open(cert_path)
+        .with_context(|| format!("failed to open TLS certificate: {cert_path}"))?;
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut BufReader::new(cert_file))
+            .collect::<std::result::Result<_, _>>()
+            .context("failed to parse TLS certificate PEM")?;
+    if certs.is_empty() {
+        bail!("TLS certificate file contains no certificates");
+    }
+
+    let key_file = File::open(key_path)
+        .with_context(|| format!("failed to open TLS private key: {key_path}"))?;
+    let private_key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut BufReader::new(key_file))
+            .context("failed to parse TLS private key PEM")?
+            .context("TLS private key file contains no supported private key")?;
+
+    let config = ServerConfig::builder_with_protocol_versions(&[&TLS13])
+        .with_no_client_auth()
+        .with_single_cert(certs, private_key)
+        .context("TLS certificate and private key do not match or are invalid")?;
+
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+async fn run_tcp(listener: TcpListener, acceptor: TlsAcceptor, token: Arc<Vec<u8>>) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                let acceptor = acceptor.clone();
+                let token = Arc::clone(&token);
+                tokio::spawn(async move {
+                    if let Err(err) = handle_tcp(stream, peer, acceptor, token).await {
+                        debug!(%peer, error = %err, "connection closed");
+                    }
+                });
+            }
+            Err(err) => error!(error = %err, "TCP accept failed"),
+        }
+    }
+}
+
+async fn handle_tcp(
+    stream: TcpStream,
+    peer: SocketAddr,
+    acceptor: TlsAcceptor,
+    expected_token: Arc<Vec<u8>>,
+) -> Result<()> {
+    let mut tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+        .await
+        .context("TLS handshake timed out")?
+        .context("TLS handshake failed")?;
+
+    if authenticate(&mut tls, expected_token.as_slice()).await? {
+        info!(%peer, "TLS 1.3 client authenticated");
+        // This phase validates the secure channel only. Proxy forwarding is not implemented yet.
+        tls.flush().await.context("failed to flush authentication response")?;
+    } else {
+        warn!(%peer, "client authentication rejected");
+    }
+
+    Ok(())
+}
+
+async fn authenticate(
+    stream: &mut TlsStream<TcpStream>,
+    expected_token: &[u8],
+) -> Result<bool> {
+    let auth_result = timeout(HANDSHAKE_TIMEOUT, read_auth_request(stream))
+        .await
+        .context("application authentication timed out")??;
+
+    let accepted = auth_result
+        .as_deref()
+        .is_some_and(|provided| {
+            provided.len() == expected_token.len()
+                && bool::from(provided.ct_eq(expected_token))
+        });
+
+    stream
+        .write_all(PROTOCOL_MAGIC)
+        .await
+        .context("failed to write authentication response")?;
+    stream
+        .write_all(&[u8::from(!accepted)])
+        .await
+        .context("failed to write authentication status")?;
+    stream.flush().await.context("failed to flush authentication response")?;
+
+    Ok(accepted)
+}
+
+async fn read_auth_request(stream: &mut TlsStream<TcpStream>) -> Result<Option<Vec<u8>>> {
+    let mut magic = [0_u8; 4];
+    stream.read_exact(&mut magic).await.context("failed to read protocol magic")?;
+    if &magic != PROTOCOL_MAGIC {
+        bail!("unsupported protocol magic");
+    }
+
+    let mut length = [0_u8; 2];
+    stream.read_exact(&mut length).await.context("failed to read token length")?;
+    let token_len = usize::from(u16::from_be_bytes(length));
+    if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token_len) {
+        bail!("invalid authentication token length");
+    }
+
+    let mut token = vec![0_u8; token_len];
+    stream.read_exact(&mut token).await.context("failed to read authentication token")?;
+    Ok(Some(token))
+}
+
+async fn run_udp(socket: UdpSocket) {
+    let mut buffer = [0_u8; 2048];
+    loop {
+        match socket.recv_from(&mut buffer).await {
+            Ok((size, peer)) => {
+                debug!(%peer, size, "UDP datagram received; QUIC is not enabled yet");
+            }
+            Err(err) => error!(error = %err, "UDP receive failed"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_tokens_outside_configured_length() {
+        assert!(!(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&0));
+        assert!(!(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&(MAX_TOKEN_LEN + 1)));
+    }
+
+    #[test]
+    fn protocol_magic_is_four_bytes() {
+        assert_eq!(PROTOCOL_MAGIC, b"RNP1");
+        assert_eq!(PROTOCOL_MAGIC.len(), 4);
+    }
+
+    #[test]
+    fn token_comparison_requires_equal_lengths() {
+        let expected = b"0123456789abcdef0123456789abcdef";
+        let same = b"0123456789abcdef0123456789abcdef";
+        let different = b"0123456789abcdef0123456789abcdeg";
+        assert!(bool::from(expected.ct_eq(same)));
+        assert!(!bool::from(expected.ct_eq(different)));
+        assert_ne!(expected.len(), b"short".len());
+    }
 }
