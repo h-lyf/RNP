@@ -1,7 +1,13 @@
 use anyhow::{Context, Result, bail};
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName, version::TLS13};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::WebPkiSupportedAlgorithms,
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    version::TLS13,
+    ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+};
 use serde::Deserialize;
-use std::{fs::{self, File}, io::BufReader, net::{IpAddr, SocketAddr}, sync::Arc, time::Duration};
+use std::{fs, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream, lookup_host},
@@ -29,7 +35,6 @@ struct ClientSettings {
     listen: String,
     server_addr: String,
     server_name: String,
-    tls_ca: String,
     auth_token: String,
 }
 #[derive(Debug, Deserialize)]
@@ -57,7 +62,7 @@ async fn main() -> Result<()> {
     let filter = EnvFilter::try_new(&config.logging.level).context("invalid logging.level")?;
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let tls = build_tls_connector(&config.client.tls_ca)?;
+    let tls = build_tls_connector()?;
     let listen: SocketAddr = config.client.listen.parse().context("client.listen must be a socket address")?;
     let server_addr = config.client.server_addr.clone();
     let server_name = config.client.server_name.clone();
@@ -82,7 +87,7 @@ async fn main() -> Result<()> {
                     tokio::spawn(async move {
                         let _permit = permit;
                         if let Err(err) = handle_socks(stream, &server_addr, &server_name, token.as_slice(), tls).await {
-                            debug!(%peer, error = %err, "SOCKS5 session closed");
+                            warn!(%peer, error = %err, "SOCKS5 session failed");
                         }
                     });
                 }
@@ -98,17 +103,63 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn build_tls_connector(ca_path: &str) -> Result<TlsConnector> {
-    let file = File::open(ca_path).with_context(|| format!("cannot open CA certificate: {ca_path}"))?;
-    let certs = rustls_pemfile::certs(&mut BufReader::new(file))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("invalid CA certificate PEM")?;
-    if certs.is_empty() { bail!("CA certificate file contains no certificates"); }
-    let mut roots = RootCertStore::empty();
-    for cert in certs { roots.add(cert).context("failed to add CA certificate")?; }
+/// Accepts any server certificate while still verifying the TLS handshake
+/// signature with the public key contained in that certificate.
+///
+/// This deliberately skips certificate-chain, validity-period, and hostname
+/// checks. TLS 1.3 encryption remains enabled, but the connection is vulnerable
+/// to man-in-the-middle attacks because the server identity is not authenticated.
+#[derive(Debug)]
+struct AcceptAnyCertificate {
+    supported: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for AcceptAnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+fn build_tls_connector() -> Result<TlsConnector> {
+    let provider = rustls::crypto::ring::default_provider();
+    let verifier = AcceptAnyCertificate {
+        supported: provider.signature_verification_algorithms,
+    };
+
     let config = ClientConfig::builder_with_protocol_versions(&[&TLS13])
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
+
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
