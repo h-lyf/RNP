@@ -177,7 +177,10 @@ async fn handle_tcp(
     }
 
     info!(%peer, "TLS 1.3 client authenticated");
-    let (host, port) = read_destination(&mut tls).await?;
+    // Apply one deadline to the complete destination frame, not only its first byte.
+    let (host, port) = timeout(HANDSHAKE_TIMEOUT, read_destination(&mut tls))
+        .await
+        .context("destination request timed out")??;
     let destination = format_destination(&host, port);
 
     let mut remote = match timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port))).await
@@ -264,9 +267,7 @@ async fn read_auth_request(stream: &mut TlsStream<TcpStream>) -> Result<Option<V
 }
 
 async fn read_destination(stream: &mut TlsStream<TcpStream>) -> Result<(String, u16)> {
-    let atyp = timeout(HANDSHAKE_TIMEOUT, stream.read_u8())
-        .await
-        .context("destination request timed out")??;
+    let atyp = stream.read_u8().await.context("failed to read destination address type")?;
     let host = match atyp {
         1 => {
             let mut bytes = [0_u8; 4];
