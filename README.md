@@ -1,35 +1,45 @@
-# RNP
+# RNP Server
 
-RNP is a Rust networking project. The first repository milestone is a small runtime bootstrap for the PingLess Rust container.
+RNP server source code for the PingLess Rust container.
 
-## PingLess runtime
+## PingLess deployment
 
-The repository is arranged so the provider's fixed startup command works from the repository root:
+Configure the PingLess server to use this repository:
 
-```bash
-cargo run --release
-```
+- Repository: `https://github.com/h-lyf/RNP`
+- Branch: `server`
+- Docker image: `ghcr.io/ptero-eggs/yolks:rust_latest`
+- Server port: `25573` for both TCP and UDP
+- Auto update: enable `AUTO_UPDATE=1` if you want startup to pull the latest commit from the checked-out branch.
 
-The default listener configuration is TCP and UDP on `0.0.0.0:25573`. TCP and UDP can bind the same numeric port because they are separate transport protocols.
-
-Optional environment variables:
-
-| Variable | Default | Description |
-|---|---|---|
-| `RNP_BIND` | `0.0.0.0` | Bind address |
-| `RNP_PORT` | `25573` | Shared TCP/UDP port |
-| `RUST_LOG` | `info` | Log filter |
-
-## Current milestone
-
-This bootstrap only verifies that the Rust container can start and bind both TCP and UDP on the assigned port. It does **not** yet implement TLS, QUIC, client authentication, proxying, UDP forwarding, or multiplexing. Those features must be added and tested as separate milestones; this bootstrap must not be mistaken for a usable encrypted proxy.
-
-## GitHub Actions
-
-Every push or pull request to `main` runs formatting, tests, and a release build for Linux x86_64. The server artifact is uploaded as `rnp-server-linux-x86_64`.
-
-PingLess's fixed startup command remains compatible:
+The provider's startup command must remain unchanged:
 
 ```bash
 if [[ -d .git ]] && [[ {{AUTO_UPDATE}} == "1" ]]; then git pull; fi; cargo run --release
 ```
+
+The startup command runs from the repository root. Therefore, PingLess must clone the `server` branch as its deployed branch. The `git pull` command updates that checked-out branch; it does not switch branches.
+
+## Runtime configuration
+
+The server reads these environment variables:
+
+| Variable | Default | Description |
+|---|---|---|
+| `RNP_BIND` | `0.0.0.0` | Bind address |
+| `RNP_PORT` | `25573` | TCP and UDP port |
+| `RUST_LOG` | `info` | Log filter |
+
+TCP and UDP use separate transport namespaces, so both can bind to port `25573`.
+
+## Current implementation status
+
+This is currently a transport bootstrap only. It opens TCP and UDP listeners and logs accepted connections/datagrams. It does **not** yet implement TLS, QUIC, client authentication, proxy forwarding, UDP forwarding, or multiplexing. It is not yet a usable proxy server.
+
+## GitHub Actions
+
+Pushes and pull requests targeting `server` run formatting checks, tests, and a Linux x86_64 server build.
+
+After a successful push build, the workflow updates the existing `rnp` Git tag and GitHub Release in place. It does not create a new versioned release for each build.
+
+The release binary is a separate build artifact. PingLess runs the Rust source from the `server` branch using `cargo run --release`.
