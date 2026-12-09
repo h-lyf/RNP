@@ -1,0 +1,22 @@
+[package]
+name = "rnp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+default-run = "rnp-server"
+
+[[bin]]
+name = "rnp-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
