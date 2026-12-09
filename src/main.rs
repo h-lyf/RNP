@@ -313,9 +313,20 @@ async fn handle_udp_associate(
     let mut downloaded_bytes = 0_u64;
     let mut uploaded_packets = 0_u64;
     let mut downloaded_packets = 0_u64;
+    let mut report = tokio::time::interval(Duration::from_secs(10));
+    report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = report.tick() => {
+                info!(
+                    uploaded_bytes,
+                    uploaded_packets,
+                    downloaded_bytes,
+                    downloaded_packets,
+                    "SOCKS5 UDP relay statistics"
+                );
+            }
             received = udp.recv_from(&mut udp_buffer) => {
                 let (size, source) = received.context("UDP receive failed")?;
                 if source == server_socket {
