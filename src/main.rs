@@ -494,11 +494,26 @@ async fn run_udp_session(
     let mut downloaded_bytes = 0_u64;
     let mut uploaded_packets = 0_u64;
     let mut downloaded_packets = 0_u64;
+    let mut received_from_client_bytes = 0_u64;
+    let mut received_from_client_packets = 0_u64;
+    let mut report = tokio::time::interval(Duration::from_secs(10));
+    report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let idle = tokio::time::sleep(UDP_SESSION_IDLE_TIMEOUT);
     tokio::pin!(idle);
 
     loop {
         tokio::select! {
+            _ = report.tick() => {
+                info!(
+                    received_from_client_bytes,
+                    received_from_client_packets,
+                    uploaded_bytes,
+                    uploaded_packets,
+                    downloaded_bytes,
+                    downloaded_packets,
+                    "UDP relay statistics"
+                );
+            }
             _ = &mut idle => {
                 info!(
                     uploaded_bytes,
@@ -511,6 +526,8 @@ async fn run_udp_session(
             }
             incoming = receiver.recv() => {
                 let Some((peer, packet)) = incoming else { break };
+                received_from_client_bytes += packet.len() as u64;
+                received_from_client_packets += 1;
                 idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE_TIMEOUT);
                 client_peer = Some(peer);
                 match parse_udp_destination(&packet) {
@@ -530,17 +547,17 @@ async fn run_udp_session(
                                             uploaded_bytes += size as u64;
                                             uploaded_packets += 1;
                                         }
-                                        Err(err) => debug!(%destination, error = %err, "UDP destination send failed"),
+                                        Err(err) => warn!(%destination, error = %err, "UDP destination send failed"),
                                     }
                                 } else {
-                                    debug!(%host, port, "UDP destination has no address matching relay socket family");
+                                    warn!(%host, port, "UDP destination has no address matching relay socket family");
                                 }
                             }
-                            Ok(Err(err)) => debug!(%host, port, error = %err, "UDP destination lookup failed"),
-                            Err(_) => debug!(%host, port, "UDP destination lookup timed out"),
+                            Ok(Err(err)) => warn!(%host, port, error = %err, "UDP destination lookup failed"),
+                            Err(_) => warn!(%host, port, "UDP destination lookup timed out"),
                         }
                     }
-                    Err(err) => debug!(error = %err, "invalid UDP relay datagram"),
+                    Err(err) => warn!(error = %err, "invalid UDP relay datagram"),
                 }
             }
             received = remote_socket.recv_from(&mut buffer) => {
@@ -558,7 +575,7 @@ async fn run_udp_session(
                                     downloaded_bytes += size as u64;
                                     downloaded_packets += 1;
                                 }
-                                Err(err) => debug!(%client, error = %err, "failed to return UDP datagram"),
+                                Err(err) => warn!(%client, error = %err, "failed to return UDP datagram"),
                             }
                         }
                     }
