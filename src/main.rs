@@ -507,8 +507,11 @@ async fn run_udp_session(
     let idle = tokio::time::sleep(UDP_SESSION_IDLE_TIMEOUT);
     tokio::pin!(idle);
     // DNS lookups run independently so a slow resolver cannot block UDP replies.
-    let mut dns_tasks: JoinSet<(String, u16, std::result::Result<(SocketAddr, Vec<u8>), String>)> =
-        JoinSet::new();
+    let mut dns_tasks: JoinSet<(
+        String,
+        u16,
+        std::result::Result<(SocketAddr, Vec<u8>), String>,
+    )> = JoinSet::new();
 
     loop {
         tokio::select! {
@@ -641,10 +644,7 @@ async fn run_udp_session(
     sessions.lock().await.remove(&session_id);
     info!(
         uploaded_bytes,
-        downloaded_bytes,
-        uploaded_packets,
-        downloaded_packets,
-        "UDP association closed"
+        downloaded_bytes, uploaded_packets, downloaded_packets, "UDP association closed"
     );
 }
 
