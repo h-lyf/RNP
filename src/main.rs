@@ -7,10 +7,10 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
 };
 use serde::Deserialize;
-use std::{fs, net::SocketAddr, sync::Arc, time::Duration};
+use std::{fs, net::{IpAddr, SocketAddr}, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
-    net::{TcpListener, TcpStream, lookup_host},
+    net::{TcpListener, TcpStream, UdpSocket, lookup_host},
     signal,
     sync::Semaphore,
     time::timeout,
@@ -21,6 +21,8 @@ use tracing_subscriber::EnvFilter;
 
 const CONFIG_PATH: &str = "config/client.toml";
 const MAGIC: &[u8; 4] = b"RNP1";
+const UDP_MAGIC: &[u8; 4] = b"RNU1";
+const UDP_SESSION_ID_LEN: usize = 16;
 const MAX_CONNECTIONS: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DOMAIN_LEN: usize = 255;
@@ -184,9 +186,16 @@ async fn handle_socks(
     let mut header = [0_u8; 4];
     timeout(IO_TIMEOUT, local.read_exact(&mut header)).await.context("SOCKS request timeout")??;
     if header[0] != 5 { bail!("invalid SOCKS request version"); }
+    if header[1] == 3 {
+        if header[2] != 0 {
+            send_socks_reply(&mut local, 1).await?;
+            bail!("reserved SOCKS field is not zero");
+        }
+        return handle_udp_associate(local, server_addr, server_name, token, connector).await;
+    }
     if header[1] != 1 {
         send_socks_reply(&mut local, 7).await?;
-        bail!("only SOCKS5 CONNECT is supported");
+        bail!("unsupported SOCKS5 command");
     }
     if header[2] != 0 {
         send_socks_reply(&mut local, 1).await?;
@@ -224,6 +233,137 @@ async fn handle_socks(
     let (up, down) = copy_bidirectional(&mut local, &mut tls).await.context("SOCKS relay failed")?;
     debug!(uploaded = up, downloaded = down, "SOCKS tunnel finished");
     Ok(())
+}
+
+async fn handle_udp_associate(
+    mut local: TcpStream,
+    server_addr: &str,
+    server_name: &str,
+    token: &[u8],
+    connector: TlsConnector,
+) -> Result<()> {
+    let _client_requested_bound = read_socks_address(&mut local, 1).await?;
+    let _client_requested_port = timeout(IO_TIMEOUT, local.read_u16())
+        .await.context("UDP ASSOCIATE port timeout")??;
+
+    let udp_bind = if local.local_addr()?.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let udp = UdpSocket::bind(udp_bind).await.context("failed to bind local UDP socket")?;
+    let local_udp = udp.local_addr()?;
+
+    let remote = connect_server(server_addr).await?;
+    let name = ServerName::try_from(server_name.to_owned()).context("invalid TLS server_name")?;
+    let mut tls = timeout(IO_TIMEOUT, connector.connect(name, remote))
+        .await.context("TLS handshake timeout")??;
+
+    let token_len = u16::try_from(token.len()).context("token is too long")?;
+    tls.write_all(MAGIC).await?;
+    tls.write_u16(token_len).await?;
+    tls.write_all(token).await?;
+    tls.flush().await?;
+
+    let mut auth = [0_u8; 5];
+    timeout(IO_TIMEOUT, tls.read_exact(&mut auth)).await.context("authentication response timeout")??;
+    if &auth[..4] != MAGIC || auth[4] != 0 {
+        bail!("server rejected UDP association authentication");
+    }
+    tls.write_u8(0x03).await?;
+    tls.flush().await?;
+
+    let mut association = [0_u8; 1 + UDP_SESSION_ID_LEN];
+    timeout(IO_TIMEOUT, tls.read_exact(&mut association))
+        .await.context("UDP association response timeout")??;
+    if association[0] != 0 {
+        bail!("server rejected UDP association");
+    }
+    let session_id = &association[1..];
+
+    let mut reply = Vec::with_capacity(10);
+    reply.extend_from_slice(&[5, 0, 0]);
+    match local_udp.ip() {
+        IpAddr::V4(ip) => {
+            reply.push(1);
+            reply.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            reply.push(4);
+            reply.extend_from_slice(&ip.octets());
+        }
+    }
+    reply.extend_from_slice(&local_udp.port().to_be_bytes());
+    local.write_all(&reply).await?;
+    local.flush().await?;
+
+    let server_socket = resolve_server_udp(server_addr, local_udp.is_ipv4()).await?;
+    info!(%local_udp, %server_socket, "SOCKS5 UDP association ready");
+
+    let mut udp_buffer = vec![0_u8; 65_507];
+    let mut tcp_buffer = [0_u8; 1];
+    let mut client_peer: Option<SocketAddr> = None;
+
+    loop {
+        tokio::select! {
+            received = udp.recv_from(&mut udp_buffer) => {
+                let (size, peer) = received.context("local UDP receive failed")?;
+                if peer.ip() != local.peer_addr()?.ip() {
+                    debug!(%peer, "ignored UDP packet from a different client IP");
+                    continue;
+                }
+                if size < 4 || udp_buffer[0] != 0 || udp_buffer[1] != 0 || udp_buffer[2] != 0 {
+                    continue;
+                }
+                if client_peer.is_some_and(|known| known != peer) {
+                    debug!(%peer, "UDP client endpoint changed");
+                }
+                client_peer = Some(peer);
+                let mut framed = Vec::with_capacity(4 + UDP_SESSION_ID_LEN + size - 3);
+                framed.extend_from_slice(UDP_MAGIC);
+                framed.extend_from_slice(session_id);
+                framed.extend_from_slice(&udp_buffer[3..size]);
+                udp.send_to(&framed, server_socket).await.context("failed to send UDP packet to server")?;
+            }
+            received = udp.recv_from(&mut udp_buffer) => {
+                let (size, source) = received.context("UDP receive failed")?;
+                if source != server_socket || size < 4 + UDP_SESSION_ID_LEN + 3
+                    || &udp_buffer[..4] != UDP_MAGIC
+                    || &udp_buffer[4..4 + UDP_SESSION_ID_LEN] != session_id {
+                    continue;
+                }
+                if let Some(client) = client_peer {
+                    udp.send_to(&udp_buffer[4 + UDP_SESSION_ID_LEN..size], client)
+                        .await.context("failed to return UDP packet to SOCKS application")?;
+                }
+            }
+            read = tls.read(&mut tcp_buffer) => {
+                match read {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        warn!("unexpected data on UDP association control connection");
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err).context("UDP association control connection failed"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_server_udp(address: &str, prefer_ipv4: bool) -> Result<SocketAddr> {
+    let mut addrs = timeout(IO_TIMEOUT, lookup_host(address))
+        .await.context("server UDP DNS lookup timeout")??;
+    let resolved: Vec<_> = addrs.by_ref().collect();
+    resolved.into_iter()
+        .find(|addr| addr.is_ipv4() == prefer_ipv4)
+        .or_else(|| {
+            // If the local SOCKS listener family differs, the OS may still support dual-stack.
+            None
+        })
+        .or_else(|| {
+            // Preserve a deterministic fallback when only one address family resolves.
+            None
+        })
+        .ok_or_else(|| anyhow::anyhow!("server address has no compatible UDP address"))
 }
 
 async fn read_socks_address(stream: &mut TcpStream, atyp: u8) -> Result<(u8, Vec<u8>)> {
